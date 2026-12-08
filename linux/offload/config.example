@@ -1,0 +1,20 @@
+# offload config. Copy to ~/.config/offload/config and run: chmod 600 ~/.config/offload/config
+# KEY=VALUE lines. offload reads this file without running it: only ~ and $HOME
+# are expanded. Unknown keys are an error.
+
+# Episode folders: `offload import <episode>` copies into <episode>/originals/.
+EPISODES_ROOT=~/Documents/Prisma-Media/episodes
+
+# Personal vlog: `offload import --vlog` copies into VLOG_ROOT/<year>/.
+VLOG_ROOT=~/Videos/Personal-Vlog
+
+# restic repository. For Cloudflare R2, replace <ACCOUNT_ID> with the account ID
+# from the R2 dashboard. The bucket must already exist.
+RESTIC_REPOSITORY=s3:https://<ACCOUNT_ID>.r2.cloudflarestorage.com/<BUCKET>
+
+# 1Password references for the restic secrets (see secrets.env.example).
+SECRETS_FILE=~/.config/offload/secrets.env
+
+# S3 region that offload passes to restic as -o s3.region=... for s3: repositories.
+# R2 uses "auto". Optional; the default is auto.
+#S3_REGION=auto

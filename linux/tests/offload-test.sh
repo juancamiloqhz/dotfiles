@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# End-to-end test for linux/bin/offload. Everything happens in a temp folder:
+# a fake DCIM folder instead of the phone, a local restic repository, secrets
+# from the environment instead of 1Password, and HOME inside the temp folder so
+# no real folder is touched. Exits 77 (skipped) when restic is not installed,
+# after running every step that does not need it.
+set -euo pipefail
+
+OFFLOAD="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/offload"
+T=$(mktemp -d)
+cleanup() { rm -rf -- "$T"; }
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+for c in ffmpeg ffprobe exiftool jq sha256sum; do
+  command -v "$c" >/dev/null || { echo "offload-test: $c is required" >&2; exit 1; }
+done
+HAVE_RESTIC=0
+if command -v restic >/dev/null; then HAVE_RESTIC=1; fi
+
+export HOME="$T/home" TZ=UTC
+unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME RESTIC_REPOSITORY RESTIC_PASSWORD_FILE RESTIC_PASSWORD_COMMAND
+export OFFLOAD_PHONE_DIR="$T/phone" OFFLOAD_SECRETS=env RESTIC_PASSWORD=offload-test-only
+mkdir -p "$HOME/.config/offload" "$T/episodes/E001-test" "$T/episodes/E000-old/originals"
+cat > "$HOME/.config/offload/config" <<EOF
+# offload test config
+EPISODES_ROOT=$T/episodes
+VLOG_ROOT="~/vlog"
+RESTIC_REPOSITORY=$T/restic-repo
+EOF
+chmod 600 "$HOME/.config/offload/config"
+cd "$T"
+
+fail() { printf '%s\n' "${OUT:-}" >&2; printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+ok() { printf 'ok - %s\n' "$*"; }
+# Run offload without a terminal (no prompts); keep its output in OUT.
+run() { set +e; OUT=$("$OFFLOAD" "$@" < /dev/null 2>&1); RC=$?; set -e; }
+expect_ok() { run "$@"; [ "$RC" -eq 0 ] || fail "offload $* exited $RC"; }
+expect_fail() { run "$@"; [ "$RC" -ne 0 ] || fail "offload $* should have failed"; }
+has() { grep -qF -- "$1" <<< "$OUT" || fail "output lacks: $1"; }
+lacks() { ! grep -qF -- "$1" <<< "$OUT" || fail "output has: $1"; }
+# The status or list line of one phone file must contain $2.
+row_has() { grep -E "^$1 " <<< "$OUT" | grep -qF -- "$2" || fail "line for $1 lacks: $2"; }
+safe_count() { has "Safe to delete from the phone: $1 files"; }
+check_sums() { (cd "$1" && sha256sum -c --quiet SHA256SUMS) || fail "sha256sum -c in $1"; }
+
+D="$T/phone/DCIM"
+mkdir -p "$D/100APPLE" "$D/101APPLE"
+mkmov() {  # file, Apple creation date, colour
+  ffmpeg -v error -nostdin -f lavfi -i "color=c=$3:s=16x16:d=0.2" -c:v mpeg4 \
+    -movflags use_metadata_tags -metadata "com.apple.quicktime.creationdate=$2" -y "$1"
+}
+mkmov "$D/100APPLE/IMG_0001.MOV" 2026-11-13T09:59:17-0500 black
+mkmov "$D/100APPLE/IMG_0002.MOV" 2025-12-31T23:30:00-0500 blue
+mkmov "$D/100APPLE/IMG_0003.MOV" 2026-11-14T10:00:00-0500 green  # Live Photo motion
+printf 'not a real HEIC\n' > "$D/100APPLE/IMG_0003.HEIC"          # named by file time
+touch -d '2026-11-14 10:00:00' "$D/100APPLE/IMG_0003.HEIC"
+ffmpeg -v error -nostdin -f lavfi -i color=c=red:s=16x16 -frames:v 1 -y "$D/100APPLE/IMG_0004.JPG"
+exiftool -q -overwrite_original '-DateTimeOriginal=2026:11:15 08:15:30' "$D/100APPLE/IMG_0004.JPG"
+mkmov "$D/101APPLE/IMG_0005.MOV" 2026-11-20T18:45:00-0500 red
+mkmov "$D/101APPLE/IMG_0006.MOV" 2026-10-01T12:00:00-0500 white
+# An older clip copied by other means: plain name, no manifest.
+OLD="$T/episodes/E000-old/originals"
+cp "$D/101APPLE/IMG_0006.MOV" "$OLD/IMG_0006.MOV"
+
+# 1. The list hides photos and Live Photo motion, and marks copies.
+expect_ok import E001-test --list
+has "100APPLE/IMG_0001.MOV"
+lacks "IMG_0003"
+lacks "IMG_0004"
+row_has 101APPLE/IMG_0006.MOV "✓ imported"
+grep -E '^100APPLE/IMG_0001.MOV ' <<< "$OUT" | grep -qv "imported" || fail "IMG_0001 marked too early"
+ok "list hides photos and Live Photo motion, marks copies"
+
+# 2. Import into an episode, named by recording date, with a manifest.
+E="$T/episodes/E001-test/originals"
+expect_ok import E001-test --files IMG_0001.MOV,101APPLE/IMG_0005.MOV
+cmp "$D/100APPLE/IMG_0001.MOV" "$E/20261113_095917_IMG_0001.MOV"
+cmp "$D/101APPLE/IMG_0005.MOV" "$E/20261120_184500_IMG_0005.MOV"
+[ "$(stat -c %Y "$E/20261113_095917_IMG_0001.MOV")" = "$(stat -c %Y "$D/100APPLE/IMG_0001.MOV")" ] \
+  || fail "modification time not kept"
+has "| IMG_0001.MOV | 20261113_095917_IMG_0001.MOV | 2026-11-13 09:59:17 |"
+check_sums "$E"
+[ "$(wc -l < "$E/SHA256SUMS")" -eq 2 ] || fail "expected 2 manifest lines"
+ok "episode import: names, mtime, summary table, sha256sum -c"
+
+expect_fail import E001-test --files IMG_0003.MOV
+has "need --photos"
+expect_ok import E001-test --photos --files IMG_0003.HEIC,IMG_0003.MOV
+[ -f "$E/20261114_100000_IMG_0003.HEIC" ] && [ -f "$E/20261114_100000_IMG_0003.MOV" ] \
+  || fail "Live Photo pair not imported"
+check_sums "$E"
+ok "Live Photo pair needs --photos and imports both halves"
+
+cp "$E/SHA256SUMS" "$T/sums.before"
+expect_ok import E001-test --files IMG_0001.MOV
+has "skipped (already in originals)"
+cmp "$E/SHA256SUMS" "$T/sums.before"
+ok "importing again skips and leaves the manifest alone"
+
+# 3. Vlog import goes to VLOG_ROOT/<recording year>.
+V="$HOME/vlog/2025"
+expect_ok import --vlog --files IMG_0002.MOV
+cmp "$D/100APPLE/IMG_0002.MOV" "$V/20251231_233000_IMG_0002.MOV"
+check_sums "$V"
+expect_ok import --vlog --list
+row_has 100APPLE/IMG_0002.MOV "✓ imported"
+row_has 100APPLE/IMG_0001.MOV "✓ imported"
+[ -z "$(find "$T/episodes" "$HOME/vlog" -name '.*.partial')" ] || fail ".partial left behind"
+ok "vlog import into the year folder; marks find both roots"
+
+# 4. manifest adds missing entries, never rewrites, and reports mismatches.
+expect_ok manifest E000-old
+has "IMG_0006.MOV: added"
+check_sums "$OLD"
+cp "$OLD/SHA256SUMS" "$T/old.before"
+expect_ok manifest "$OLD"
+has "0 added, 1 matched"
+cmp "$OLD/SHA256SUMS" "$T/old.before"
+M="$T/misc"
+mkdir -p "$M"
+printf 'one\n' > "$M/a.txt"
+printf 'two\n' > "$M/b.txt"
+printf '%064d  a.txt\n' 0 > "$M/SHA256SUMS"
+expect_fail manifest "$M"
+has "MISMATCH: $M/a.txt"
+has "b.txt: added"
+[ "$(head -n1 "$M/SHA256SUMS")" = "$(printf '%064d  a.txt' 0)" ] || fail "wrong entry was rewritten"
+[ "$(wc -l < "$M/SHA256SUMS")" -eq 2 ] || fail "b.txt entry missing"
+ok "manifest: adds, keeps existing entries, reports mismatch loudly"
+
+# 5. Before a backup nothing is safe; --hash compares phone and laptop.
+expect_ok status --hash
+safe_count 0
+row_has 100APPLE/IMG_0001.MOV "ok"
+row_has 101APPLE/IMG_0006.MOV "ok"
+has "Optimize iPhone Storage"
+ok "status before backup: nothing safe"
+
+# 6. init, backup and verify against a local repository.
+if [ "$HAVE_RESTIC" -eq 1 ]; then
+  expect_ok init --yes
+  expect_fail init --yes
+  has "already exists"
+  printf 'half a copy' > "$E/.20261201_000000_IMG_9999.MOV.partial"
+  expect_ok backup
+  has "Backup done"
+  restic -r "$T/restic-repo" ls latest | grep -q '\.partial' && fail ".partial file was backed up"
+  rm -f "$E/.20261201_000000_IMG_9999.MOV.partial"
+  expect_ok verify
+  has "Restored copy matches SHA256SUMS"
+  grep -qE '^snapshot=[0-9a-f]{64}$' "$HOME/.local/state/offload/verified" || fail "no verified state"
+  ok "init refuses an existing repo; backup skips .partial; verify restores a file"
+
+  # 7. Imported, in the manifest, backed up and verified: safe.
+  expect_ok status
+  safe_count 4
+  expect_ok status --photos
+  safe_count 6
+  row_has 100APPLE/IMG_0004.JPG "not imported"
+  expect_ok status --hash
+  safe_count 4
+  ok "status: imported, backed up and verified files are safe"
+fi
+
+# 8. A corrupted laptop copy (same size) is not safe, and --hash flags it.
+F="$E/20261120_184500_IMG_0005.MOV"
+size=$(stat -c %s "$F")
+mtime=$(stat -c %Y "$F")
+printf 'X' | dd of="$F" bs=1 seek=200 conv=notrunc status=none
+[ "$(stat -c %s "$F")" = "$size" ] || fail "corruption changed the size"
+if [ "$HAVE_RESTIC" -eq 1 ]; then
+  expect_ok status
+  row_has 101APPLE/IMG_0005.MOV "changed since"
+  safe_count 3
+fi
+expect_fail status --hash
+row_has 101APPLE/IMG_0005.MOV "LAPTOP DIFFERS"
+has "do not match SHA256SUMS"
+# Same corruption with the old date put back: only --hash can tell.
+touch -d "@$mtime" "$F"
+expect_fail status --hash
+row_has 101APPLE/IMG_0005.MOV "LAPTOP DIFFERS"
+if [ "$HAVE_RESTIC" -eq 1 ]; then safe_count 3; fi
+ok "corrupted laptop copy: not safe, --hash flags it"
+
+# 9. A new phone file is neither imported nor backed up.
+mkmov "$D/101APPLE/IMG_0007.MOV" 2026-12-01T09:00:00-0500 yellow
+expect_ok status
+row_has 101APPLE/IMG_0007.MOV "not imported"
+lacks "  101APPLE/IMG_0007.MOV  ("
+ok "new phone file shows as not imported"
+
+if [ "$HAVE_RESTIC" -eq 0 ]; then
+  echo "SKIPPED: restic is not installed (sudo pacman -S restic). init, backup, verify and the safe-to-delete counts did not run."
+  exit 77
+fi
+echo "offload end-to-end test passed"

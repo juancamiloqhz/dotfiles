@@ -1,9 +1,12 @@
 # Arch Linux packages for the Linux setup. One per line; comments start with #.
-# iPhone over USB (used by linux/bin/iphone)
+# iPhone over USB (used by linux/bin/offload)
 libimobiledevice
 usbmuxd
 ifuse
-# Used by `iphone import`: picker, video dates, photo dates
+# Used by `offload import` and `offload status`: picker, video dates, photo dates
 gum
 ffmpeg
 perl-image-exiftool
+# Used by `offload init`, `backup`, `verify` and `status`: backup and its JSON output
+restic
+jq

@@ -33,6 +33,9 @@ tail -20 ~/.local/share/dotfiles-backup/backup.log
 # Verify encrypted backup and restore in an isolated temp directory
 bash scripts/test-env-backup.sh
 
+# End-to-end test of linux/bin/offload in a temp directory (fake phone, local restic repo)
+bash linux/tests/offload-test.sh
+
 ```
 
 ## Architecture
@@ -45,7 +48,7 @@ bash scripts/test-env-backup.sh
 - **`iterm2/install.sh`** — standalone installer for iTerm2 + Cobalt2 theme. Installs Oh My Zsh, Powerline fonts, Cobalt2 ZSH theme, tmux, and it2 CLI. Called automatically by the main install.sh. The iTerm2 JSON profile must be imported manually.
 - **`iterm2/juancamiloqhz-cobalt2.json`** — pre-configured iTerm2 profile with Cobalt2 colors, Menlo Regular 15 font, Powerline glyphs, and word-navigation key mappings.
 - **`linux/install.sh`** — Linux (Arch/Omarchy) counterpart to `install.sh`; it does not run on macOS. Installs the packages in `linux/packages.txt` with pacman (needs sudo) and symlinks `linux/bin/*` into `~/.local/bin`, backing up conflicts like the macOS script. `--links-only` skips packages. The Linux side has no LaunchAgent, Brewfile or Cursor symlinks.
-- **`linux/bin/iphone`** — mounts the iPhone photo library with `ifuse` at `~/iphone` (`iphone`, `iphone unmount`). `iphone import <episode>` copies picked files into `<episode>/originals` as `YYYYMMDD_HHMMSS_<phone name>`, verifies each copy by SHA-256 and never deletes from the phone.
+- **`linux/bin/offload`** — iPhone footage import and backup. `offload mount`/`unmount` mount the phone read-only with `ifuse` at `~/iphone`. `offload import <episode>` (or `--vlog`) copies picked files into `<episode>/originals` (or `VLOG_ROOT/<year>`) as `YYYYMMDD_HHMMSS_<phone name>`, verifies each copy by SHA-256 and appends it to `SHA256SUMS`. `manifest`, `init`, `backup`, `verify` and `status` manage manifests and a restic repository; every restic call runs through `op run --env-file` so secrets never touch disk. Config is `~/.config/offload/config` (parsed, never sourced; examples in `linux/offload/`). It never deletes from the phone, and never forgets or prunes snapshots.
 
 ## Symlink mapping
 

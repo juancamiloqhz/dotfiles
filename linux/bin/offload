@@ -1,40 +1,279 @@
 #!/usr/bin/env bash
-# Mount or unmount the iPhone photo library (DCIM) at ~/iphone over USB,
-# or import selected videos (and optionally photos) into an episode folder.
+# offload: copy iPhone footage into episode or vlog folders with SHA-256
+# manifests, back it up with restic, and report which phone files are safe to
+# delete. It never deletes or changes anything on the phone.
+# The jq programs, `bash -c` scripts and literal '$HOME' patterns use $ inside
+# single quotes on purpose.
+# shellcheck disable=SC2016
 set -euo pipefail
+
 MNT="$HOME/iphone"
-EPISODES_ROOT="${IPHONE_IMPORT_ROOT:-$HOME/Documents/Prisma-Media/episodes}"
-LIST_LIMIT="${IPHONE_IMPORT_LIMIT:-200}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/offload"
+CONFIG_FILE="$CONFIG_DIR/config"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/offload"
+VERIFIED_FILE="$STATE_DIR/verified"
+LIST_LIMIT="${OFFLOAD_LIST_LIMIT:-200}"
+SECRETS_MODE="${OFFLOAD_SECRETS:-op}"
+MANIFEST=SHA256SUMS
+MANIFEST_RE='^([0-9a-fA-F]{64}) [ *](.+)$'
 
 usage() {
   cat >&2 <<EOF
-usage: iphone [mount|unmount]
-       iphone import <episode>
+usage: offload mount | unmount
+       offload import <episode> [--photos | --no-photos] [--all | --files <name,...> | --list]
+       offload import --vlog [--photos | --no-photos] [--all | --files <name,...> | --list]
+       offload manifest <folder>...
+       offload status [--hash] [--photos | --no-photos]
+       offload init [--yes]
+       offload backup
+       offload verify
 
-import copies the clips you pick into <episode>/originals, named
-YYYYMMDD_HHMMSS_<phone name> from the recording date, and verifies each copy.
-<episode> is a folder name under $EPISODES_ROOT or a path.
-Nothing on the phone is changed or deleted.
+import    copies the files you pick into <episode>/originals, or VLOG_ROOT/<year>
+          with --vlog, as YYYYMMDD_HHMMSS_<phone name>, verifies each copy and
+          adds its SHA-256 to SHA256SUMS. <episode> is a folder name under
+          EPISODES_ROOT or a path.
+manifest  adds SHA256SUMS entries for files that have none and reports entries
+          that no longer match their file.
+status    shows which phone files are on the laptop, in the backup and verified,
+          and which are safe to delete. --hash also compares the contents.
+init      creates the restic repository that backup and verify use.
+
+Config: $CONFIG_FILE. Nothing on the phone is ever changed or deleted.
 EOF
-  exit 2
+  exit "${1:-2}"
 }
 
+die() { printf 'offload: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+# For problems that must not be missed: bold red on a terminal.
+loud() {
+  if [ -t 2 ]; then printf '\033[1;31m%s\033[0m\n' "$*" >&2; else printf '%s\n' "$*" >&2; fi
+}
+need() { command -v "$1" >/dev/null || die "$1 is not installed. Install it with: sudo pacman -S $2"; }
+human_size() { numfmt --to=si --suffix=B --format='%.1f' "$1"; }
+# One-line progress on stderr, only on a terminal.
+progress() { if [ -t 2 ]; then printf '\r\033[K%s' "$*" >&2; fi; }
+progress_done() { if [ -t 2 ]; then printf '\r\033[K' >&2; fi; }
+
+# Globals, not locals: the EXIT trap runs after the functions' scopes are gone.
+COPY_PID=""
+PARTIAL=""
+MOUNTED_HERE=0
+TMP=""
+cleanup() {
+  if [ -n "$COPY_PID" ]; then
+    pkill -P "$COPY_PID" 2>/dev/null || true
+    kill "$COPY_PID" 2>/dev/null || true
+  fi
+  if [ -n "$PARTIAL" ]; then rm -f -- "$PARTIAL"; fi
+  if [ -n "$TMP" ]; then rm -rf -- "$TMP"; fi
+  if [ "$MOUNTED_HERE" -eq 1 ]; then do_unmount; fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+ensure_tmp() { if [ -z "$TMP" ]; then TMP=$(mktemp -d); fi; }
+
+# --- Config ------------------------------------------------------------------
+
+check_private() {
+  local mode
+  mode=$(stat -c %a "$1")
+  if (( 8#$mode & 8#077 )); then warn "$1 can be read by other users. Run: chmod 600 $1"; fi
+}
+
+# KEY=VALUE lines. Values are never executed: only ~ and $HOME are expanded.
+load_config() {
+  EPISODES_ROOT="$HOME/Documents/Prisma-Media/episodes"
+  VLOG_ROOT="$HOME/Videos/Personal-Vlog"
+  REPO=""
+  SECRETS_FILE="$CONFIG_DIR/secrets.env"
+  S3_REGION=auto
+  [ -f "$CONFIG_FILE" ] || return 0
+  check_private "$CONFIG_FILE"
+  local line key value n=0
+  local re='^[[:space:]]*([A-Z_][A-Z0-9_]*)[[:space:]]*=[[:space:]]*(.*[^[:space:]])?[[:space:]]*$'
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    [[ $line =~ $re ]] || die "$CONFIG_FILE line $n: expected KEY=VALUE"
+    key=${BASH_REMATCH[1]}
+    value=${BASH_REMATCH[2]}
+    if [[ $value =~ ^\"(.*)\"$ ]] || [[ $value =~ ^\'(.*)\'$ ]]; then value=${BASH_REMATCH[1]}; fi
+    case $value in
+      "~") value=$HOME ;;
+      "~/"*) value="$HOME/${value:2}" ;;
+    esac
+    value=${value//'${HOME}'/$HOME}
+    value=${value//'$HOME'/$HOME}
+    case $key in
+      EPISODES_ROOT) EPISODES_ROOT=$value ;;
+      VLOG_ROOT) VLOG_ROOT=$value ;;
+      RESTIC_REPOSITORY) REPO=$value ;;
+      SECRETS_FILE) SECRETS_FILE=$value ;;
+      S3_REGION) S3_REGION=$value ;;
+      *) die "$CONFIG_FILE line $n: unknown key $key" ;;
+    esac
+  done < "$CONFIG_FILE"
+  for key in EPISODES_ROOT VLOG_ROOT SECRETS_FILE; do
+    [[ ${!key} == /* ]] || die "$CONFIG_FILE: $key must be an absolute path (or start with ~/)."
+  done
+}
+
+# The secrets file holds 1Password references only, never the values.
+check_secrets_file() {
+  [ -f "$SECRETS_FILE" ] || die "Secrets file not found: $SECRETS_FILE (see linux/offload/secrets.env.example)."
+  check_private "$SECRETS_FILE"
+  local line key value n=0 have=" "
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    [[ $line =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]] || die "$SECRETS_FILE line $n: expected KEY=op://..."
+    key=${BASH_REMATCH[1]}
+    value=${BASH_REMATCH[2]}
+    if [[ $value =~ ^\"(.*)\"$ ]]; then value=${BASH_REMATCH[1]}; fi
+    [[ $value == op://* ]] \
+      || die "$SECRETS_FILE line $n: $key is not an op:// reference. This file holds 1Password references, never secret values."
+    have+="$key "
+  done < "$SECRETS_FILE"
+  local required=(RESTIC_PASSWORD)
+  if [[ $REPO == s3:* ]]; then required+=(AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY); fi
+  for key in "${required[@]}"; do
+    [[ $have == *" $key "* ]] || die "$SECRETS_FILE has no $key line."
+  done
+}
+
+# --- restic ------------------------------------------------------------------
+
+RESTIC_OPTS=()
+restic_ready() {
+  need restic restic
+  need jq jq
+  [ -n "$REPO" ] || die "Set RESTIC_REPOSITORY in $CONFIG_FILE (see linux/offload/config.example)."
+  [[ $REPO != *'<'* ]] || die "Replace the placeholder in RESTIC_REPOSITORY in $CONFIG_FILE."
+  case $SECRETS_MODE in
+    op)
+      need op 1password-cli
+      check_secrets_file
+      ;;
+    env)
+      [ -n "${RESTIC_PASSWORD:-}${RESTIC_PASSWORD_FILE:-}${RESTIC_PASSWORD_COMMAND:-}" ] \
+        || die "OFFLOAD_SECRETS=env needs RESTIC_PASSWORD in the environment."
+      ;;
+    *) die "OFFLOAD_SECRETS must be op or env, not $SECRETS_MODE." ;;
+  esac
+  RESTIC_OPTS=(-r "$REPO")
+  # Cloudflare R2 takes the region "auto"; see S3_REGION in the README.
+  if [[ $REPO == s3:* ]]; then RESTIC_OPTS+=(-o "s3.region=$S3_REGION"); fi
+}
+
+# Every restic call goes through `op run`, so the secret values exist only in
+# restic's environment: never on disk and never in this shell.
+run_restic() {
+  case ${1:-} in
+    forget|prune|repair|rewrite|migrate|key) die "offload never runs restic $1." ;;
+  esac
+  if [ "$SECRETS_MODE" = env ]; then
+    restic "${RESTIC_OPTS[@]}" "$@"
+  else
+    op run --env-file "$SECRETS_FILE" -- restic "${RESTIC_OPTS[@]}" "$@"
+  fi
+}
+
+# Same, for file contents on stdout: op's secret masking must not touch them.
+run_restic_raw() {
+  if [ "$SECRETS_MODE" = env ]; then
+    restic "${RESTIC_OPTS[@]}" "$@"
+  else
+    op run --no-masking --env-file "$SECRETS_FILE" -- restic "${RESTIC_OPTS[@]}" "$@"
+  fi
+}
+
+JQ_HS='def hs: if . >= 1e9 then "\(. / 1e8 | floor / 10)GB" elif . >= 1e6 then "\(. / 1e5 | floor / 10)MB" elif . >= 1e3 then "\(. / 1e2 | floor / 10)kB" else "\(.)B" end;'
+# restic prints times like 2026-11-13T09:59:17.123456789-05:00.
+JQ_EPOCH='def epoch: sub("\\.[0-9]+"; "") | capture("^(?<b>.*T[0-9:]+)(?<z>Z|[+-][0-9]{2}:[0-9]{2})$") as $c
+  | (($c.b + "Z") | fromdateiso8601)
+    - (if $c.z == "Z" then 0 else (($c.z[0:1] + "1") | tonumber) * (($c.z[1:3] | tonumber) * 3600 + ($c.z[4:6] | tonumber) * 60) end);'
+JQ_LS="$JQ_EPOCH"'
+(.message_type // .struct_type) as $t
+| if $t == "snapshot" then "S\t\(.id)"
+  elif $t == "node" and .type == "file" then "F\t\(.path)\t\(.size)\t\(first(.mtime | try epoch catch empty) // -1)"
+  else empty end'
+JQ_BACKUP="$JQ_HS"'
+if .message_type == "status" then
+  if $tty then ("\r  \((.percent_done // 0) * 100 | floor)%  \(.bytes_done // 0 | hs) / \(.total_bytes // 0 | hs)  \(.files_done // 0) / \(.total_files // 0) files   " | stderr | empty) else empty end
+elif .message_type == "summary" then tojson + "\n"
+else empty end'
+JQ_SUMMARY="$JQ_HS"'"Snapshot \(.snapshot_id // "none")
+  files: \(.files_new) new, \(.files_changed) changed, \(.files_unmodified) unchanged
+  added: \(.data_added | hs) (\(.data_added_packed | hs) after compression)
+  total: \(.total_files_processed) files, \(.total_bytes_processed | hs) in \(.total_duration | floor)s"'
+
+# Load the files of a snapshot ("latest" offload snapshot, or an ID) into two
+# associative arrays, path -> size and path -> mtime. Sets SNAP_ID.
+SNAP_ID=""
+snapshot_index() {
+  local spec=$1 kind a b c args=(ls --json)
+  local -n _snap_size=$2 _snap_mtime=$3
+  if [ "$spec" = latest ]; then args+=(--tag offload); fi
+  args+=("$spec")
+  ensure_tmp
+  SNAP_ID=""
+  run_restic "${args[@]}" | jq -r "$JQ_LS" > "$TMP/ls.tsv" || return 1
+  while IFS=$'\t' read -r kind a b c; do
+    case $kind in
+      S) SNAP_ID=$a ;;
+      F) _snap_size[$a]=$b; _snap_mtime[$a]=$c ;;
+    esac
+  done < "$TMP/ls.tsv"
+  [ -n "$SNAP_ID" ]
+}
+
+VF_SNAP_ID=""
+VF_TIME=""
+read_verified() {
+  VF_SNAP_ID="" VF_TIME=""
+  [ -f "$VERIFIED_FILE" ] || return 1
+  local k v repo=""
+  while IFS='=' read -r k v; do
+    case $k in
+      time) VF_TIME=$v ;;
+      snapshot) VF_SNAP_ID=$v ;;
+      repository) repo=$v ;;
+    esac
+  done < "$VERIFIED_FILE"
+  [[ $VF_SNAP_ID =~ ^[0-9a-f]{8,64}$ ]] && [ "$repo" = "$REPO" ]
+}
+
+# --- Phone -------------------------------------------------------------------
+
 do_mount() {
+  if [ -n "${OFFLOAD_PHONE_DIR:-}" ]; then
+    echo "OFFLOAD_PHONE_DIR is set: using $OFFLOAD_PHONE_DIR instead of the phone."
+    return
+  fi
+  need idevice_id libimobiledevice
+  need ifuse ifuse
   if [ -z "$(idevice_id -l 2>/dev/null)" ]; then
-    echo "No iPhone detected. Unlock it, tap Trust if asked, and check the cable." >&2
-    exit 1
+    die "No iPhone detected. Unlock it, tap Trust if asked, and check the cable."
   fi
   mkdir -p "$MNT"
   if mountpoint -q "$MNT"; then
     echo "Already mounted at $MNT"
   else
-    ifuse "$MNT"
-    echo "Mounted at $MNT"
+    # Read-only, so nothing on the phone can be changed through the mount.
+    ifuse "$MNT" -o ro
+    echo "Mounted at $MNT (read-only)"
   fi
 }
 
 do_unmount() {
-  if mountpoint -q "$MNT"; then
+  if [ -n "${OFFLOAD_PHONE_DIR:-}" ]; then
+    echo "OFFLOAD_PHONE_DIR is set: nothing to unmount."
+  elif mountpoint -q "$MNT"; then
     fusermount -u "$MNT"
     echo "Unmounted $MNT. Safe to unplug."
   else
@@ -42,17 +281,256 @@ do_unmount() {
   fi
 }
 
-human_size() { numfmt --to=si --suffix=B --format='%.1f' "$1"; }
+# Sets PHONE_DCIM. OFFLOAD_PHONE_DIR=<dir> uses <dir>/DCIM instead of the phone.
+PHONE_DCIM=""
+open_phone() {
+  if [ -n "${OFFLOAD_PHONE_DIR:-}" ]; then
+    PHONE_DCIM="$OFFLOAD_PHONE_DIR/DCIM"
+    [ -d "$PHONE_DCIM" ] || die "No DCIM folder in OFFLOAD_PHONE_DIR ($OFFLOAD_PHONE_DIR)."
+    return
+  fi
+  if ! mountpoint -q "$MNT"; then
+    do_mount
+    MOUNTED_HERE=1
+  fi
+  PHONE_DCIM="$MNT/DCIM"
+}
+
+# Phone files, newest first, in parallel arrays. A video with a photo of the
+# same name next to it is the motion part of a Live Photo: it is listed only
+# when photos are included, with kind "live photo".
+PH_REL=() PH_SIZE=() PH_EPOCH=() PH_KIND=()
+scan_phone() {
+  local photos=$1 all epoch size rel kind
+  PH_REL=() PH_SIZE=() PH_EPOCH=() PH_KIND=()
+  all=$(find "$PHONE_DCIM" -type f \( -iname '*.mov' -o -iname '*.mp4' -o -iname '*.heic' \
+          -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \) \
+          -printf '%T@\t%s\t%P\n' | sort -rn)
+  local -A still=()
+  while IFS=$'\t' read -r epoch size rel; do
+    case "${rel,,}" in *.heic|*.jpg|*.jpeg) still["${rel%.*}"]=1 ;; esac
+  done <<< "$all"
+  while IFS=$'\t' read -r epoch size rel; do
+    [ -n "$rel" ] || continue
+    case "${rel,,}" in
+      *.mov|*.mp4)
+        if [ -n "${still[${rel%.*}]:-}" ]; then
+          [ "$photos" -eq 1 ] || continue
+          kind="live photo"
+        else
+          kind="video"
+        fi
+        ;;
+      *)
+        [ "$photos" -eq 1 ] || continue
+        kind="photo"
+        ;;
+    esac
+    PH_REL+=("$rel") PH_SIZE+=("$size") PH_EPOCH+=("${epoch%.*}") PH_KIND+=("$kind")
+  done <<< "$all"
+}
+
+# The photo prompt, shown only on a terminal.
+wants_photos() {
+  [ -t 0 ] && [ -t 1 ] && command -v gum >/dev/null && gum confirm "Include photos?" --default=false
+}
+
+warn_no_exiftool() {
+  if ! command -v exiftool >/dev/null; then
+    warn "exiftool is not installed, so photo names use the phone's file time, not the time the photo was taken. Install it with: sudo pacman -S perl-image-exiftool"
+  fi
+}
+
+# Recording date as YYYYMMDD_HHMMSS in the time zone where it was recorded.
+recorded_at() {
+  local f="$1" t
+  case "${f,,}" in
+    *.mov|*.mp4)
+      # Apple's tag keeps the local recording time, e.g. 2026-11-13T09:59:17-0500.
+      t=$(ffprobe -v error -show_entries format_tags=com.apple.quicktime.creationdate \
+            -of default=nw=1:nk=1 "$f" < /dev/null 2>/dev/null || true)
+      if [[ $t =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2}) ]]; then
+        printf '%s%s%s_%s%s%s\n' "${BASH_REMATCH[@]:1:6}"
+        return
+      fi
+      t=$(ffprobe -v error -show_entries format_tags=creation_time \
+            -of default=nw=1:nk=1 "$f" < /dev/null 2>/dev/null || true)
+      if [ -n "$t" ] && date -d "$t" +%Y%m%d_%H%M%S 2>/dev/null; then
+        return
+      fi
+      ;;
+    *)
+      if command -v exiftool >/dev/null; then
+        t=$(exiftool -s3 -d '%Y%m%d_%H%M%S' -DateTimeOriginal "$f" < /dev/null 2>/dev/null || true)
+        if [[ $t =~ ^[0-9]{8}_[0-9]{6}$ ]]; then
+          echo "$t"
+          return
+        fi
+      fi
+      ;;
+  esac
+  # Fallback: the file's modification time on the phone.
+  date -r "$f" +%Y%m%d_%H%M%S
+}
+
+# --- Laptop and manifests ----------------------------------------------------
+
+# The roots that exist, with symlinks resolved, so their paths match the paths
+# restic stores in snapshots.
+laptop_roots() {
+  local r
+  for r in "$EPISODES_ROOT" "$VLOG_ROOT"; do
+    if [ -d "$r" ]; then realpath -e -- "$r"; fi
+  done
+}
+
+# Every file under the given folders (hidden files and folders skipped), by
+# full path, by name and by phone name (the part after YYYYMMDD_HHMMSS_), plus
+# every SHA256SUMS entry, by full path.
+declare -A L_SIZE=() L_MTIME=() L_BYNAME=() L_BYPHONE=() MAN=() MAN_BAD=()
+index_laptop() {
+  local root size mtime path name
+  L_SIZE=() L_MTIME=() L_BYNAME=() L_BYPHONE=() MAN=() MAN_BAD=()
+  for root in "$@"; do
+    [ -d "$root" ] || continue
+    while IFS=$'\t' read -r size mtime path; do
+      [ -z "${L_SIZE[$path]:-}" ] || continue
+      name=${path##*/}
+      if [ "$name" = "$MANIFEST" ]; then
+        load_manifest "$path"
+        L_SIZE[$path]=$size
+        continue
+      fi
+      L_SIZE[$path]=$size
+      L_MTIME[$path]=${mtime%.*}
+      L_BYNAME[$name]+="$path"$'\n'
+      if [[ $name =~ ^[0-9]{8}_[0-9]{6}_(.+)$ ]]; then L_BYPHONE[${BASH_REMATCH[1]}]+="$path"$'\n'; fi
+    done < <(find "$root" -mindepth 1 -name '.*' -prune -o -type f -printf '%s\t%T@\t%p\n')
+  done
+}
+
+load_manifest() {
+  local file=$1 dir=${1%/*} line sum key
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    [[ $line =~ $MANIFEST_RE ]] || continue
+    sum=${BASH_REMATCH[1],,}
+    key="$dir/${BASH_REMATCH[2]#./}"
+    if [ -n "${MAN[$key]:-}" ] && [ "${MAN[$key]}" != "$sum" ]; then MAN_BAD[$key]=1; fi
+    MAN[$key]=$sum
+  done < "$file"
+}
+
+# Print the SHA-256 that <dir>/SHA256SUMS lists for <name>, if any.
+manifest_get() {
+  local file="$1/$MANIFEST" line
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    if [[ $line =~ $MANIFEST_RE ]] && [ "${BASH_REMATCH[2]#./}" = "$2" ]; then
+      printf '%s\n' "${BASH_REMATCH[1],,}"
+      return 0
+    fi
+  done < "$file"
+}
+
+# Append "<sha256>  <name>" to <dir>/SHA256SUMS. An existing entry is never
+# rewritten; a different one is reported and makes this fail.
+manifest_add() {
+  local dir=$1 name=$2 sum=$3 existing
+  existing=$(manifest_get "$dir" "$name")
+  if [ -z "$existing" ]; then
+    printf '%s  %s\n' "$sum" "$name" >> "$dir/$MANIFEST"
+  elif [ "$existing" != "$sum" ]; then
+    loud "$dir/$MANIFEST already lists $name with a different SHA-256. It was left unchanged: check this file."
+    return 1
+  fi
+}
+
+manifest_folder() {
+  local dir=$1 file="$1/$MANIFEST" line name sum got n=0
+  local added=0 matched=0 bad=0 missing=0 conflicts=0
+  local -A have=() seen=()
+  if [ -f "$file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      n=$((n + 1))
+      line=${line%$'\r'}
+      [[ $line =~ ^[[:space:]]*$ ]] && continue
+      if [[ $line =~ $MANIFEST_RE ]]; then
+        sum=${BASH_REMATCH[1],,}
+        name=${BASH_REMATCH[2]#./}
+        if [ -n "${have[$name]:-}" ] && [ "${have[$name]}" != "$sum" ]; then
+          loud "CONFLICT: $file lists $name twice with different hashes."
+          conflicts=$((conflicts + 1))
+        fi
+        have[$name]=${have[$name]:-$sum}
+      else
+        warn "$file line $n is not in sha256sum format; ignored."
+      fi
+    done < "$file"
+  fi
+  echo "$dir"
+  while IFS= read -r -d '' name; do
+    case $name in
+      *$'\n'*|*'\'*) warn "Skipping a file whose name has a newline or backslash: ${name//$'\n'/?}"; continue ;;
+    esac
+    seen[$name]=1
+    printf '  %s: ' "$name"
+    got=$(sha256sum < "$dir/$name" | cut -d' ' -f1)
+    if [ -z "${have[$name]:-}" ]; then
+      printf '%s  %s\n' "$got" "$name" >> "$file"
+      echo "added"
+      added=$((added + 1))
+    elif [ "${have[$name]}" = "$got" ]; then
+      echo "matches"
+      matched=$((matched + 1))
+    else
+      echo "MISMATCH"
+      loud "MISMATCH: $dir/$name does not match its SHA256SUMS entry. The entry was left unchanged."
+      bad=$((bad + 1))
+    fi
+  done < <(find "$dir" -maxdepth 1 -type f ! -name '.*' ! -name "$MANIFEST" -printf '%f\0' | sort -z)
+  for name in "${!have[@]}"; do
+    if [ -z "${seen[$name]:-}" ]; then
+      warn "$file lists $name, but that file is not in the folder."
+      missing=$((missing + 1))
+    fi
+  done
+  echo "  $added added, $matched matched, $bad mismatched, $missing missing"
+  if [ "$bad" -gt 0 ] || [ "$conflicts" -gt 0 ]; then
+    loud "$dir: $bad file(s) do not match SHA256SUMS. Compare them with the phone (offload status --hash) or the backup before trusting them."
+    return 1
+  fi
+}
+
+do_manifest() {
+  [ $# -ge 1 ] || usage
+  local arg dir rc=0
+  for arg in "$@"; do
+    if [ -d "$arg" ]; then
+      dir=$(realpath -e -- "$arg")
+    elif [ -d "$EPISODES_ROOT/$arg/originals" ]; then
+      dir="$EPISODES_ROOT/$arg/originals"
+    else
+      die "Folder not found: $arg"
+    fi
+    manifest_folder "$dir" || rc=1
+  done
+  return "$rc"
+}
+
+# --- import ------------------------------------------------------------------
 
 # Copy $1 to $2 and write the SHA-256 of the bytes read to $3, showing progress.
 copy_with_progress() {
-  local src="$1" out="$2" sumfile="$3" total cur pct rate eta start now
+  local src="$1" out="$2" sumfile="$3" total cur pct rate eta start now rc=0
   total=$(stat -c %s "$src")
   start=$(date +%s)
   # Read the phone file once: write the copy and hash the same bytes.
-  bash -c 'tee "$1" < "$2" | sha256sum > "$3"' _ "$out" "$src" "$sumfile" &
+  bash -c 'set -o pipefail; tee "$1" < "$2" | sha256sum > "$3"' _ "$out" "$src" "$sumfile" &
   COPY_PID=$!
   while kill -0 "$COPY_PID" 2>/dev/null; do
+    if [ ! -t 1 ]; then sleep 1; continue; fi
     cur=$(stat -c %s "$out" 2>/dev/null || echo 0)
     now=$(date +%s)
     pct=$(( total > 0 ? cur * 100 / total : 100 ))
@@ -67,202 +545,541 @@ copy_with_progress() {
       "$(human_size "$cur")" "$(human_size "$total")" "$(human_size "$rate")" "$eta"
     sleep 1
   done
-  wait "$COPY_PID"
+  wait "$COPY_PID" || rc=$?
   COPY_PID=""
+  if [ "$rc" -ne 0 ]; then
+    printf '\n'
+    return "$rc"
+  fi
   printf '\r  100%%  %s copied in %ss%*s\n' "$(human_size "$total")" "$(( $(date +%s) - start ))" 20 ""
 }
 
-# Recording date as YYYYMMDD_HHMMSS in the time zone where it was recorded.
-recorded_at() {
-  local f="$1" t
-  case "${f,,}" in
-    *.mov|*.mp4)
-      # Apple's tag keeps the local recording time, e.g. 2026-11-13T09:59:17-0500.
-      t=$(ffprobe -v error -show_entries format_tags=com.apple.quicktime.creationdate \
-            -of default=nw=1:nk=1 "$f" 2>/dev/null || true)
-      if [[ $t =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2}) ]]; then
-        printf '%s%s%s_%s%s%s\n' "${BASH_REMATCH[@]:1:6}"
-        return
-      fi
-      t=$(ffprobe -v error -show_entries format_tags=creation_time \
-            -of default=nw=1:nk=1 "$f" 2>/dev/null || true)
-      if [ -n "$t" ] && date -d "$t" +%Y%m%d_%H%M%S 2>/dev/null; then
-        return
-      fi
-      ;;
-    *)
-      if command -v exiftool >/dev/null; then
-        t=$(exiftool -s3 -d '%Y%m%d_%H%M%S' -DateTimeOriginal "$f" 2>/dev/null || true)
-        if [[ $t =~ ^[0-9]{8}_[0-9]{6}$ ]]; then
-          echo "$t"
-          return
-        fi
-      fi
-      ;;
-  esac
-  # Fallback: the file's modification time on the phone.
-  date -r "$f" +%Y%m%d_%H%M%S
-}
-
 do_import() {
-  [ $# -eq 1 ] || usage
-  [ -t 0 ] && [ -t 1 ] || { echo "iphone import needs an interactive terminal." >&2; exit 1; }
-
-  local episode
-  if [ -d "$1" ]; then
-    episode=$(realpath "$1")
-  elif [ -d "$EPISODES_ROOT/$1" ]; then
-    episode="$EPISODES_ROOT/$1"
-  else
-    echo "Episode folder not found: $1" >&2
-    if [ -d "$EPISODES_ROOT" ]; then
-      echo "Episodes in $EPISODES_ROOT:" >&2
-      ls -1 "$EPISODES_ROOT" >&2
-    fi
-    exit 1
-  fi
-  local dest="$episode/originals"
-
-  # Globals, not locals: the EXIT trap runs after this function's scope is gone.
-  MOUNTED_HERE=0
-  mountpoint -q "$MNT" || MOUNTED_HERE=1
-  do_mount
-  PARTIAL=""
-  COPY_PID=""
-  trap 'if [ -n "${COPY_PID:-}" ]; then kill "$COPY_PID" 2>/dev/null || true; fi
-        rm -f "${PARTIAL:-}"; if [ "${MOUNTED_HERE:-0}" -eq 1 ]; then do_unmount; fi' EXIT
-
-  local photos=0
-  if gum confirm "Include photos?" --default=false; then
-    photos=1
-    if ! command -v exiftool >/dev/null; then
-      echo "Warning: exiftool is not installed, so photo names use the phone's file time," >&2
-      echo "not the time the photo was taken. Install it with: sudo pacman -S perl-image-exiftool" >&2
-    fi
-  fi
-
-  # Newest first: "epoch<TAB>bytes<TAB>path relative to DCIM".
-  local all
-  all=$(find "$MNT/DCIM" -type f \( -iname '*.mov' -o -iname '*.mp4' -o -iname '*.heic' \
-          -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \) \
-          -printf '%T@\t%s\t%P\n' | sort -rn)
-
-  # A video with a photo of the same name next to it is the motion part of a Live Photo.
-  local -A still=()
-  local epoch size rel
-  while IFS=$'\t' read -r epoch size rel; do
-    case "${rel,,}" in *.heic|*.jpg|*.jpeg) still["${rel%.*}"]=1 ;; esac
-  done <<< "$all"
-
-  local labels=() kind mark count=0
-  while IFS=$'\t' read -r epoch size rel; do
-    [ -n "$rel" ] || continue
-    case "${rel,,}" in
-      *.mov|*.mp4)
-        if [ -n "${still[${rel%.*}]:-}" ]; then
-          [ $photos -eq 1 ] || continue
-          kind="live photo"
-        else
-          kind="video"
-        fi
-        ;;
-      *)
-        [ $photos -eq 1 ] || continue
-        kind="photo"
-        ;;
+  local target="" vlog=0 photos="" mode="" wanted="" list_only=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --vlog) vlog=1 ;;
+      --photos) photos=1 ;;
+      --no-photos) photos=0 ;;
+      --all) mode=all ;;
+      --files) [ $# -ge 2 ] || usage; mode=files; wanted=$2; shift ;;
+      --files=*) mode=files; wanted=${1#--files=} ;;
+      --list) list_only=1 ;;
+      -*) usage ;;
+      *) [ -z "$target" ] || usage; target=$1 ;;
     esac
-    mark=""
-    if compgen -G "$dest/$(basename "$rel")" >/dev/null \
-       || compgen -G "$dest/[0-9]*_[0-9]*_$(basename "$rel")" >/dev/null; then
-      mark="✓ imported"
-    fi
-    labels+=("$(printf '%-24s  %s  %8s  %-10s  %s' "$rel" \
-      "$(date -d "@${epoch%.*}" '+%b %d %H:%M')" "$(human_size "$size")" "$kind" "$mark")")
-    count=$((count + 1))
-    [ "$count" -lt "$LIST_LIMIT" ] || break
-  done <<< "$all"
+    shift
+  done
+  if [ "$vlog" -eq 1 ]; then [ -z "$target" ] || usage; else [ -n "$target" ] || usage; fi
+  # --all and --files are the non-interactive selection: no picker, no prompts.
+  local interactive=0
+  if [ -z "$mode" ] && [ "$list_only" -eq 0 ]; then
+    interactive=1
+    [ -t 0 ] && [ -t 1 ] || die "offload import needs an interactive terminal (or --all, --files or --list)."
+    need gum gum
+  fi
+  need ffprobe ffmpeg
 
-  if [ ${#labels[@]} -eq 0 ]; then
+  local episode="" base_dir label
+  if [ "$vlog" -eq 1 ]; then
+    base_dir=$VLOG_ROOT
+    label="the vlog"
+  else
+    if [ -d "$target" ]; then
+      episode=$(realpath -e -- "$target")
+    elif [ -d "$EPISODES_ROOT/$target" ]; then
+      episode="$EPISODES_ROOT/$target"
+    else
+      echo "Episode folder not found: $target" >&2
+      if [ -d "$EPISODES_ROOT" ]; then
+        echo "Episodes in $EPISODES_ROOT:" >&2
+        ls -1 "$EPISODES_ROOT" >&2
+      fi
+      exit 1
+    fi
+    base_dir="$episode/originals"
+    label=$(basename "$episode")
+  fi
+
+  open_phone
+  if [ -z "$photos" ]; then
+    photos=0
+    if [ "$interactive" -eq 1 ] && wants_photos; then photos=1; fi
+  fi
+  if [ "$photos" -eq 1 ]; then warn_no_exiftool; fi
+  scan_phone "$photos"
+
+  # "✓ imported": a copy is already anywhere under EPISODES_ROOT or VLOG_ROOT.
+  local roots=()
+  mapfile -t roots < <(laptop_roots)
+  if [ -d "$base_dir" ]; then roots+=("$(realpath -e -- "$base_dir")"); fi
+  index_laptop "${roots[@]}"
+
+  local n=${#PH_REL[@]} i j rel base mark labels=()
+  local -A idx_of=()
+  for ((i = 0; i < n; i++)); do
+    rel=${PH_REL[i]}
+    idx_of[$rel]=$i
+    [ "$i" -lt "$LIST_LIMIT" ] || continue
+    base=${rel##*/}
+    mark=""
+    if [ -n "${L_BYNAME[$base]:-}${L_BYPHONE[$base]:-}" ]; then mark="✓ imported"; fi
+    labels+=("$(printf '%-24s  %s  %8s  %-10s  %s' "$rel" \
+      "$(date -d "@${PH_EPOCH[i]}" '+%b %d %H:%M')" "$(human_size "${PH_SIZE[i]}")" "${PH_KIND[i]}" "$mark")")
+  done
+  if [ "$n" -eq 0 ]; then
     echo "No matching files on the phone."
     exit 0
   fi
-
-  local picked
-  picked=$(gum choose --no-limit --height 20 \
-    --header "Pick files for $(basename "$episode") (x = select, enter = confirm, esc = cancel)" \
-    "${labels[@]}") || true
-  if [ -z "$picked" ]; then
-    echo "Nothing selected."
+  if [ "$list_only" -eq 1 ]; then
+    printf '%s\n' "${labels[@]}"
     exit 0
   fi
 
-  # Plan each copy: source, final name, recording date, size.
-  local plan=() total=0 src base when final
-  while read -r rel _; do
-    src="$MNT/DCIM/$rel"
-    base=$(basename "$rel")
+  local picked=() names=() name found choice
+  case $mode in
+    all)
+      for ((i = 0; i < n && i < LIST_LIMIT; i++)); do picked+=("$i"); done
+      ;;
+    files)
+      IFS=',' read -ra names <<< "$wanted"
+      for name in "${names[@]}"; do
+        [ -n "$name" ] || continue
+        found=${idx_of[$name]:-}
+        if [ -z "$found" ]; then
+          for ((j = 0; j < n; j++)); do
+            if [ "${PH_REL[j]##*/}" = "$name" ]; then
+              [ -z "$found" ] || die "$name is in more than one DCIM folder. Use the folder/name form."
+              found=$j
+            fi
+          done
+        fi
+        [ -n "$found" ] || die "$name is not in the list. Photos and Live Photo videos need --photos."
+        picked+=("$found")
+      done
+      ;;
+    *)
+      choice=$(gum choose --no-limit --height 20 \
+        --header "Pick files for $label (x = select, enter = confirm, esc = cancel)" \
+        "${labels[@]}") || true
+      if [ -z "$choice" ]; then
+        echo "Nothing selected."
+        exit 0
+      fi
+      while read -r rel _; do
+        if [ -n "${idx_of[$rel]:-}" ]; then picked+=("${idx_of[$rel]}"); fi
+      done <<< "$choice"
+      ;;
+  esac
+
+  # Plan each copy: source, final name, recording date, size, destination.
+  local plan=() total=0 src when final dest size
+  local -A planned=()
+  for i in "${picked[@]}"; do
+    [ -z "${planned[$i]:-}" ] || continue
+    planned[$i]=1
+    rel=${PH_REL[i]}
+    src="$PHONE_DCIM/$rel"
+    base=${rel##*/}
     when=$(recorded_at "$src")
     final="${when}_${base}"
-    size=$(stat -c %s "$src")
-    plan+=("$src"$'\t'"$final"$'\t'"$when"$'\t'"$size")
+    if [ "$vlog" -eq 1 ]; then dest="$VLOG_ROOT/${when:0:4}"; else dest=$base_dir; fi
+    size=${PH_SIZE[i]}
+    plan+=("$src"$'\t'"$final"$'\t'"$when"$'\t'"$size"$'\t'"$dest")
     total=$((total + size))
-    echo "  $base  ->  originals/$final  ($(human_size "$size"))"
-  done <<< "$picked"
+    echo "  $base  ->  ${dest##*/}/$final  ($(human_size "$size"))"
+  done
 
-  mkdir -p "$dest"
+  mkdir -p "$base_dir"
   local free
-  free=$(df --output=avail -B1 "$dest" | tail -n1)
+  free=$(df --output=avail -B1 "$base_dir" | tail -n1)
   if [ "$total" -gt "$free" ]; then
-    echo "Not enough space in $dest: need $(human_size "$total"), free $(human_size "$free")." >&2
-    exit 1
+    die "Not enough space in $base_dir: need $(human_size "$total"), free $(human_size "$free")."
   fi
-  gum confirm "Copy ${#plan[@]} file(s) ($(human_size "$total")) to $dest?" || { echo "Cancelled."; exit 0; }
+  if [ "$interactive" -eq 1 ]; then
+    gum confirm "Copy ${#plan[@]} file(s) ($(human_size "$total")) to $base_dir?" || { echo "Cancelled."; exit 0; }
+  fi
 
-  local results=() sumfile src_sum dst_sum status line
-  sumfile=$(mktemp)
+  ensure_tmp
+  local results=() sumfile="$TMP/sum" src_sum dst_sum status line saved failed=0
   for line in "${plan[@]}"; do
-    IFS=$'\t' read -r src final when size <<< "$line"
-    base=$(basename "$src")
+    IFS=$'\t' read -r src final when size dest <<< "$line"
+    base=${src##*/}
+    if [ "$vlog" -eq 1 ]; then saved="${dest##*/}/$final"; else saved=$final; fi
+    mkdir -p "$dest"
     if [ -e "$dest/$final" ] || [ -e "$dest/$base" ]; then
-      status="skipped (already in originals)"
+      status="skipped (already in ${dest##*/})"
     else
       PARTIAL="$dest/.$final.partial"
       echo "Copying $base ($(human_size "$size"))"
-      copy_with_progress "$src" "$PARTIAL" "$sumfile"
-      src_sum=$(cut -d' ' -f1 "$sumfile")
-      gum spin --title "Verifying $base..." -- bash -c 'sha256sum "$1" > "$2"' _ "$PARTIAL" "$sumfile"
-      dst_sum=$(cut -d' ' -f1 "$sumfile")
-      if [ "$src_sum" = "$dst_sum" ]; then
-        touch -r "$src" "$PARTIAL"
-        mv -n "$PARTIAL" "$dest/$final"
-        status="ok, sha256 $src_sum"
+      if copy_with_progress "$src" "$PARTIAL" "$sumfile"; then
+        src_sum=$(cut -d' ' -f1 "$sumfile")
+        if [ "$interactive" -eq 1 ]; then
+          gum spin --title "Verifying $base..." -- bash -c 'sha256sum < "$1" > "$2"' _ "$PARTIAL" "$sumfile"
+        else
+          sha256sum < "$PARTIAL" > "$sumfile"
+        fi
+        dst_sum=$(cut -d' ' -f1 "$sumfile")
+        if [ "$src_sum" = "$dst_sum" ]; then
+          touch -r "$src" "$PARTIAL"
+          mv -n "$PARTIAL" "$dest/$final" || true
+          if [ -e "$PARTIAL" ]; then
+            # Another copy appeared meanwhile; mv -n left it alone.
+            rm -f "$PARTIAL"
+            status="skipped (already in ${dest##*/})"
+          elif manifest_add "$dest" "$final" "$src_sum"; then
+            status="ok, sha256 $src_sum"
+          else
+            status="ok, sha256 $src_sum, but SHA256SUMS lists another hash"
+            failed=1
+          fi
+        else
+          rm -f "$PARTIAL"
+          status="FAILED: checksum mismatch, copy removed"
+          failed=1
+        fi
       else
         rm -f "$PARTIAL"
-        status="FAILED: checksum mismatch, copy removed"
+        status="FAILED: read error, copy removed"
+        failed=1
       fi
       PARTIAL=""
     fi
     echo "$base: $status"
-    results+=("| $base | $final | ${when:0:4}-${when:4:2}-${when:6:2} ${when:9:2}:${when:11:2}:${when:13:2} | $(human_size "$size") | $status |")
+    results+=("| $base | $saved | ${when:0:4}-${when:4:2}-${when:6:2} ${when:9:2}:${when:11:2}:${when:13:2} | $(human_size "$size") | $status |")
   done
-  rm -f "$sumfile"
 
   echo
-  echo "Summary for media.md:"
+  if [ "$vlog" -eq 1 ]; then echo "Summary:"; else echo "Summary for media.md:"; fi
   echo
   echo "| Phone file | Saved as | Recorded | Size | Check |"
   echo "| --- | --- | --- | --- | --- |"
   printf '%s\n' "${results[@]}"
   echo
   echo "Nothing was deleted from the phone."
+  return "$failed"
 }
 
-case "${1:-mount}" in
+# --- init, backup, verify ----------------------------------------------------
+
+do_init() {
+  local yes=0
+  case ${1:-} in
+    "") ;;
+    --yes) yes=1 ;;
+    *) usage ;;
+  esac
+  restic_ready
+  ensure_tmp
+  local rc=0
+  run_restic cat config > /dev/null 2> "$TMP/init.err" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    die "A restic repository already exists at $REPO. Nothing was changed."
+  elif [ "$rc" -ne 10 ] && ! grep -q 'repository does not exist' "$TMP/init.err"; then
+    cat "$TMP/init.err" >&2
+    die "Could not check $REPO (restic exit $rc). Nothing was changed."
+  fi
+  if [ "$yes" -eq 0 ]; then
+    [ -t 0 ] && [ -t 1 ] || die "offload init needs an interactive terminal (or --yes)."
+    need gum gum
+    gum confirm "Create a new restic repository at $REPO?" || { echo "Cancelled."; exit 0; }
+  fi
+  run_restic init
+  echo "Keep the repository password (RESTIC_PASSWORD) safe: without it the backup cannot be read."
+}
+
+do_backup() {
+  [ $# -eq 0 ] || usage
+  restic_ready
+  local roots=() r
+  for r in "$EPISODES_ROOT" "$VLOG_ROOT"; do
+    if [ -d "$r" ]; then roots+=("$(realpath -e -- "$r")"); else echo "Skipping $r: not found."; fi
+  done
+  [ ${#roots[@]} -gt 0 ] || die "Nothing to back up: neither $EPISODES_ROOT nor $VLOG_ROOT exists."
+  echo "Backing up ${roots[*]}"
+  ensure_tmp
+  local tty=false rc=0 summary
+  if [ -t 2 ]; then tty=true; fi
+  export RESTIC_PROGRESS_FPS="${RESTIC_PROGRESS_FPS:-1}"
+  run_restic backup --json --tag offload --exclude '.*.partial' "${roots[@]}" \
+    | jq --unbuffered -rj --argjson tty "$tty" "$JQ_BACKUP" > "$TMP/backup.json" || rc=$?
+  if [ "$tty" = true ]; then printf '\n' >&2; fi
+  summary=$(tail -n1 "$TMP/backup.json")
+  case $rc in
+    0) ;;
+    3) loud "restic could not read some files: the snapshot is incomplete." ;;
+    10) die "There is no repository at $REPO yet. Run: offload init" ;;
+    *) die "restic backup failed (exit $rc). No snapshot was saved." ;;
+  esac
+  [ -n "$summary" ] || die "restic backup printed no summary."
+  jq -r "$JQ_SUMMARY" <<< "$summary"
+  echo "Checking the repository (restic check)..."
+  if ! run_restic check; then
+    loud "restic check FAILED after the backup. Run offload verify before deleting anything from the phone."
+    exit 1
+  fi
+  echo "Backup done. Run offload verify to read it back before deleting anything from the phone."
+  [ "$rc" -eq 0 ] || exit 1
+}
+
+do_verify() {
+  [ $# -eq 0 ] || usage
+  restic_ready
+  local -A S_SIZE=() S_MTIME=()
+  echo "Reading the latest offload snapshot..."
+  snapshot_index latest S_SIZE S_MTIME || die "No offload snapshot to verify. Run offload backup first."
+  local snap=$SNAP_ID
+  echo "Snapshot $snap"
+  echo "Reading all repository data (restic check --read-data). This downloads the whole repository."
+  if ! run_restic check --read-data; then
+    loud "restic check --read-data FAILED. Do not delete anything from the phone."
+    exit 1
+  fi
+
+  # Restore test: one random file that has a SHA256SUMS entry on the laptop.
+  local roots=() p restorable=() pick got
+  mapfile -t roots < <(laptop_roots)
+  index_laptop "${roots[@]}"
+  for p in "${!S_SIZE[@]}"; do
+    if [ -n "${MAN[$p]:-}" ] && [ -z "${MAN_BAD[$p]:-}" ]; then restorable+=("$p"); fi
+  done
+  [ ${#restorable[@]} -gt 0 ] \
+    || die "No file in snapshot $snap has a SHA256SUMS entry, so there is nothing to test a restore with. Run offload manifest on the footage folders."
+  pick=$(printf '%s\n' "${restorable[@]}" | shuf -n1)
+  echo "Restore test: $pick ($(human_size "${S_SIZE[$pick]}"))"
+  if ! got=$(run_restic_raw dump "$snap" "$pick" | sha256sum | cut -d' ' -f1); then
+    loud "Restore test FAILED: restic dump could not read $pick."
+    exit 1
+  fi
+  if [ "$got" != "${MAN[$pick]}" ]; then
+    loud "Restore test FAILED: the restored $pick has SHA-256 $got, but SHA256SUMS lists ${MAN[$pick]}."
+    exit 1
+  fi
+  echo "Restored copy matches SHA256SUMS ($got)."
+
+  mkdir -p "$STATE_DIR"
+  local tmpf now
+  now=$(date -Iseconds)
+  tmpf=$(mktemp "$STATE_DIR/.verified.XXXXXX")
+  printf 'time=%s\nsnapshot=%s\nrepository=%s\nrestored=%s\n' "$now" "$snap" "$REPO" "$pick" > "$tmpf"
+  chmod 600 "$tmpf"
+  mv -f "$tmpf" "$VERIFIED_FILE"
+  echo "Verified snapshot $snap at $now."
+}
+
+# --- status ------------------------------------------------------------------
+
+# State of the backup for status: B_* is the latest offload snapshot and V_*
+# the snapshot of the last successful verify. *_NOTE is set when unknown.
+declare -A B_SIZE=() B_MTIME=() V_SIZE=() V_MTIME=()
+BK_NOTE="" VF_NOTE="" BK_SNAP=""
+load_backup_state() {
+  local k
+  if [ -z "$REPO" ]; then BK_NOTE="not set up" VF_NOTE="not set up"; return; fi
+  if ! command -v restic >/dev/null; then
+    warn "restic is not installed (sudo pacman -S restic), so the backup columns are unknown."
+    BK_NOTE="no restic" VF_NOTE="no restic"
+    return
+  fi
+  restic_ready
+  progress "Reading the latest backup snapshot..."
+  if ! snapshot_index latest B_SIZE B_MTIME; then
+    progress_done
+    warn "Could not read an offload snapshot. Run offload backup."
+    BK_NOTE="no backup" VF_NOTE="no backup"
+    return
+  fi
+  BK_SNAP=$SNAP_ID
+  if ! read_verified; then
+    VF_NOTE="not verified"
+  elif [ "$VF_SNAP_ID" = "$BK_SNAP" ]; then
+    for k in "${!B_SIZE[@]}"; do V_SIZE[$k]=${B_SIZE[$k]}; V_MTIME[$k]=${B_MTIME[$k]}; done
+  elif ! snapshot_index "$VF_SNAP_ID" V_SIZE V_MTIME; then
+    warn "Could not read the last verified snapshot ($VF_SNAP_ID)."
+    VF_NOTE="not verified"
+  fi
+  progress_done
+}
+
+# Is laptop file $2 in snapshot set $1 (B or V) with phone size $3 and the
+# laptop file's mtime? Prints ok or why not.
+snapshot_state() {
+  local which=$1 p=$2 size=$3 note=$4 missing=$5
+  local -n _st_size="${which}_SIZE" _st_mtime="${which}_MTIME"
+  if [ -n "$note" ]; then echo "$note"
+  elif [ -z "${_st_size[$p]:-}" ]; then echo "$missing"
+  elif [ "${_st_size[$p]}" != "$size" ]; then echo "size differs"
+  elif [ "${_st_mtime[$p]}" != "${L_MTIME[$p]}" ]; then echo "changed since"
+  else echo ok
+  fi
+}
+
+# Laptop copies of phone file $1 recorded at $2: exact name first, then the
+# plain phone name, then any other YYYYMMDD_HHMMSS_ prefix.
+candidates() {
+  printf '%s' "${L_BYNAME[${2}_$1]:-}" "${L_BYNAME[$1]:-}" "${L_BYPHONE[$1]:-}" | awk 'NF && !seen[$0]++'
+}
+
+status_notes() {
+  cat <<'EOF'
+
+Before deleting anything:
+- With Optimize iPhone Storage on, some clips are kept only in iCloud. They don't show over USB, so they are not listed here.
+- iCloud Photos is sync, not a backup: deleting a clip on the phone deletes it from iCloud too.
+- offload never deletes. Delete clips by hand in the Photos app.
+EOF
+}
+
+do_status() {
+  local hash=0 photos=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --hash) hash=1 ;;
+      --photos) photos=1 ;;
+      --no-photos) photos=0 ;;
+      *) usage ;;
+    esac
+    shift
+  done
+  need ffprobe ffmpeg
+  open_phone
+  if [ -z "$photos" ]; then
+    photos=0
+    if wants_photos; then photos=1; fi
+  fi
+  if [ "$photos" -eq 1 ]; then warn_no_exiftool; fi
+  scan_phone "$photos"
+  local n=${#PH_REL[@]}
+  if [ "$n" -eq 0 ]; then
+    echo "No matching files on the phone."
+    status_notes
+    return 0
+  fi
+  local roots=()
+  mapfile -t roots < <(laptop_roots)
+  index_laptop "${roots[@]}"
+  load_backup_state
+
+  local i j rel base size when p best score best_score phone_sum laptop_sum mismatches=0
+  local -a W=() LAP=() BK=() VF=() HS=() SAFE=() COPY=()
+  for ((i = 0; i < n; i++)); do
+    rel=${PH_REL[i]} base=${PH_REL[i]##*/} size=${PH_SIZE[i]}
+    progress "Checking $((i + 1))/$n: $rel"
+    when=$(recorded_at "$PHONE_DCIM/$rel")
+    W[i]="${when:0:4}-${when:4:2}-${when:6:2} ${when:9:2}:${when:11:2}:${when:13:2}"
+    best="" best_score=-1
+    while IFS= read -r p; do
+      score=0
+      if [ "${L_SIZE[$p]}" = "$size" ] && [ -n "${MAN[$p]:-}" ] && [ -z "${MAN_BAD[$p]:-}" ]; then score=$((score + 8)); fi
+      if [ "$(snapshot_state B "$p" "$size" "$BK_NOTE" x)" = ok ]; then score=$((score + 4)); fi
+      if [ "$(snapshot_state V "$p" "$size" "$VF_NOTE" x)" = ok ]; then score=$((score + 2)); fi
+      if [ "${p##*/}" = "${when}_$base" ]; then score=$((score + 1)); fi
+      if [ "$score" -gt "$best_score" ]; then best=$p best_score=$score; fi
+    done < <(candidates "$base" "$when")
+    COPY[i]=$best
+    HS[i]="-"
+    if [ -z "$best" ]; then
+      LAP[i]="not imported" BK[i]="-" VF[i]="-"
+    else
+      if [ "${L_SIZE[$best]}" != "$size" ]; then LAP[i]="size differs"
+      elif [ -n "${MAN_BAD[$best]:-}" ]; then LAP[i]="manifest clash"
+      elif [ -z "${MAN[$best]:-}" ]; then LAP[i]="no manifest"
+      else LAP[i]=ok
+      fi
+      BK[i]=$(snapshot_state B "$best" "$size" "$BK_NOTE" "not backed up")
+      VF[i]=$(snapshot_state V "$best" "$size" "$VF_NOTE" "not yet")
+      if [ "$hash" -eq 1 ] && [ -n "${MAN[$best]:-}" ]; then
+        progress "Hashing $rel on the phone ($(human_size "$size"))..."
+        phone_sum=$(sha256sum < "$PHONE_DCIM/$rel" | cut -d' ' -f1)
+        progress "Hashing the laptop copy of $rel..."
+        laptop_sum=$(sha256sum < "$best" | cut -d' ' -f1)
+        if [ "$phone_sum" = "${MAN[$best]}" ] && [ "$laptop_sum" = "${MAN[$best]}" ]; then HS[i]=ok
+        elif [ "$phone_sum" = "${MAN[$best]}" ]; then HS[i]="LAPTOP DIFFERS"
+        elif [ "$laptop_sum" = "${MAN[$best]}" ]; then HS[i]="PHONE DIFFERS"
+        else HS[i]="BOTH DIFFER"
+        fi
+        if [ "${HS[i]}" != ok ]; then mismatches=$((mismatches + 1)); fi
+      fi
+    fi
+    SAFE[i]=no
+    if [ "${LAP[i]}" = ok ] && [ "${BK[i]}" = ok ] && [ "${VF[i]}" = ok ] \
+       && { [ "$hash" -eq 0 ] || [ "${HS[i]}" = ok ]; }; then
+      SAFE[i]=yes
+    fi
+  done
+  progress_done
+
+  # Photos deletes both halves of a Live Photo, so both must be safe.
+  local -A still_of=()
+  for ((i = 0; i < n; i++)); do
+    if [ "${PH_KIND[i]}" = photo ]; then still_of["${PH_REL[i]%.*}"]=$i; fi
+  done
+  for ((i = 0; i < n; i++)); do
+    [ "${PH_KIND[i]}" = "live photo" ] || continue
+    j=${still_of["${PH_REL[i]%.*}"]:-}
+    [ -n "$j" ] || continue
+    if [ "${SAFE[i]}" != yes ] || [ "${SAFE[j]}" != yes ]; then
+      if [ "${SAFE[i]}" = yes ]; then SAFE[i]="no (pair)"; fi
+      if [ "${SAFE[j]}" = yes ]; then SAFE[j]="no (pair)"; fi
+    fi
+  done
+
+  echo "Laptop: ${roots[*]:-none of the folders exist yet}"
+  if [ -n "$BK_SNAP" ]; then echo "Backup: latest offload snapshot ${BK_SNAP:0:8}"; else echo "Backup: $BK_NOTE"; fi
+  if [ -n "$VF_SNAP_ID" ] && [ -z "$VF_NOTE" ]; then
+    echo "Verified: snapshot ${VF_SNAP_ID:0:8} on $VF_TIME"
+  else
+    echo "Verified: ${VF_NOTE:-no}"
+  fi
+  echo
+  printf '%-24s  %-19s  %8s  %-14s  %-14s  %-14s' "Phone file" "Recorded" "Size" "Laptop" "Backup" "Verified"
+  if [ "$hash" -eq 1 ]; then printf '  %-14s' "Hash"; fi
+  printf '  %s\n' "Safe"
+  for ((i = 0; i < n; i++)); do
+    printf '%-24s  %-19s  %8s  %-14s  %-14s  %-14s' "${PH_REL[i]}" "${W[i]}" \
+      "$(human_size "${PH_SIZE[i]}")" "${LAP[i]}" "${BK[i]}" "${VF[i]}"
+    if [ "$hash" -eq 1 ]; then printf '  %-14s' "${HS[i]}"; fi
+    printf '  %s\n' "${SAFE[i]}"
+  done
+
+  local count=0 bytes=0 list=()
+  for ((i = 0; i < n; i++)); do
+    [ "${SAFE[i]}" = yes ] || continue
+    count=$((count + 1))
+    bytes=$((bytes + PH_SIZE[i]))
+    list+=("  ${PH_REL[i]}  ($(human_size "${PH_SIZE[i]}"))  ->  ${COPY[i]/#$HOME/\~}")
+  done
+  echo
+  echo "Safe to delete from the phone: $count files ($(human_size "$bytes"))"
+  if [ "$count" -gt 0 ]; then printf '%s\n' "${list[@]}"; fi
+  if [ "$hash" -eq 0 ]; then
+    echo
+    echo "Without --hash, the phone and laptop copies are compared by name, size and date only."
+    echo "Run offload status --hash to compare their contents too (slow: it reads every file over USB)."
+  fi
+  if [ "$mismatches" -gt 0 ]; then
+    loud "$mismatches file(s) do not match SHA256SUMS. Do not delete them from the phone."
+  fi
+  status_notes
+  [ "$mismatches" -eq 0 ]
+}
+
+case "${1:-}" in
+  "") usage ;;
+  -h|--help|help) usage 0 ;;
+esac
+load_config
+case "$1" in
   mount)
     do_mount
     echo "Videos: $MNT/DCIM/101APPLE (older: 100APPLE)"
     ;;
   unmount|umount) do_unmount ;;
   import) shift; do_import "$@" ;;
+  manifest) shift; do_manifest "$@" ;;
+  status) shift; do_status "$@" ;;
+  init) shift; do_init "$@" ;;
+  backup) shift; do_backup "$@" ;;
+  verify) shift; do_verify "$@" ;;
   *) usage ;;
 esac
