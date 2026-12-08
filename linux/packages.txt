@@ -10,3 +10,5 @@ perl-image-exiftool
 # Used by `offload init`, `backup`, `verify` and `status`: backup and its JSON output
 restic
 jq
+# Used for `op run`, which gives restic its secrets; sign in through the desktop app's CLI integration
+1password-cli
