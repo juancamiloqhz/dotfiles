@@ -55,7 +55,7 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 
 ### offload: iPhone footage import and backup
 
-`offload` never deletes or changes anything on the phone. It mounts the phone read-only. You delete clips yourself in the Photos app after `offload status` lists them as safe.
+`offload` never deletes or changes anything on the phone. It mounts the phone read-only. You delete clips yourself in the Photos app after `offload status --hash` lists them as safe.
 
 **Phone setup:** in Settings → Photos, set Transfer to Mac or PC to Keep Originals. Plug in the phone, unlock it and tap Trust.
 
@@ -68,8 +68,8 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 | `offload manifest <folder>...` | Adds `SHA256SUMS` entries for files that have none                                               |
 | `offload init`                 | Creates the restic repository (asks first, refuses if one exists)                                |
 | `offload backup`               | Backs up `EPISODES_ROOT` and `VLOG_ROOT`, then runs a quick `restic check`                       |
-| `offload verify`               | Reads the whole backup back and test-restores one file                                           |
-| `offload status [--hash]`      | Lists every phone file: on the laptop, in the backup, verified, and safe to delete               |
+| `offload verify [--subset <N%>]` | Reads the whole backup back (or N% of it) and test-restores one file                         |
+| `offload status [--hash]`      | Lists every phone file: on the laptop, in the backup and verified. Only `--hash` lists the files that are safe to delete |
 
 `import` and `status` mount the phone if it isn't mounted and unmount it when they finish.
 
@@ -79,16 +79,18 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 
 **Backup:** `offload backup` runs `restic backup` of `EPISODES_ROOT` and `VLOG_ROOT` with the tag `offload`, skipping `.*.partial` files, then `restic check`. It prints the snapshot ID and a summary. offload never forgets, prunes or deletes snapshots.
 
-**Verify:** `offload verify` runs `restic check --read-data`, which downloads and checks the whole repository (R2 charges no egress fee, but it takes as long as the download). Then it picks a random file from the latest snapshot that has a `SHA256SUMS` entry, restores it with `restic dump` and compares its SHA-256 with the manifest. On success it writes the time and snapshot ID to `~/.local/state/offload/verified`.
+**Verify:** `offload verify` runs `restic check --read-data`, which downloads and checks the whole repository (R2 charges no egress fee, but it takes as long as the download). Then it picks a random file from the latest snapshot that has a `SHA256SUMS` entry, restores it with `restic dump` and compares its SHA-256 with the manifest. On success it writes the time and snapshot ID to `~/.local/state/offload/verified`, the record `status` uses for the Verified column.
 
-**Safe to delete:** `offload status` shows each phone file (videos, or photos too with the same prompt or `--photos`) with its recording date and size, and:
+`offload verify --subset 5%` is for routine runs: it runs `restic check --read-data-subset 5%`, which reads a random 5% of the data, then does the same restore test. It reports the result but never changes the verified record, so it cannot make a file look safe to delete. **Run a full `offload verify` before any big deletion from the phone.**
+
+**Safe to delete:** `offload status` and `offload status --hash` show each phone file (videos, or photos too with the same prompt or `--photos`) with its recording date and size, and:
 
 - **Laptop:** a copy is under `EPISODES_ROOT` or `VLOG_ROOT`, has a `SHA256SUMS` entry and the phone file's size.
 - **Backup:** the copy is in the latest offload snapshot with the same size and modification time.
 - **Verified:** the copy is in the snapshot of the last successful `offload verify`.
 - **Hash** (only with `--hash`): the phone file, read over USB, and the laptop copy both match the manifest. This is slow, but it proves the phone copy matches, which matters for older clips copied by other means.
 
-A file is safe to delete when all columns are ok. Photos deletes both halves of a Live Photo, so they count only when both halves are safe. Without `--hash`, a laptop copy that was damaged without changing its size or date still looks fine, so run `offload status --hash` before a big cleanup. The status output also reminds you:
+Only `offload status --hash` lists files as safe to delete: a file is safe when all columns, Hash included, are ok. Photos deletes both halves of a Live Photo, so they count only when both halves are safe. Plain `offload status` is quick, but a laptop copy that was damaged without changing its size or date still looks fine there. So it shows the same columns, calls a file with every column ok "backed up (run status --hash before deleting)", and ends with how many files are backed up and verified. Run `offload status --hash` before you delete anything from the phone. The status output also reminds you:
 
 - With Optimize iPhone Storage on, some clips are kept only in iCloud and don't show over USB.
 - iCloud Photos is sync, so deleting a clip on the phone deletes it from iCloud too.
@@ -124,7 +126,7 @@ restic's documentation for S3-compatible storage (restic 0.19) says to use `s3:h
 
 #### First setup
 
-1. Install the packages: `sudo pacman -S restic jq` (or `./linux/install.sh`).
+1. Install the packages: `sudo pacman -S restic jq 1password-cli` (or `./linux/install.sh`).
 2. In the R2 dashboard, create the bucket `<BUCKET>` and an API token with Object Read & Write on that bucket only. Note the Access Key ID, the Secret Access Key and the account ID.
 3. In 1Password, create an item `offload-r2` with the fields `access_key_id` and `secret_access_key`, and a password item `offload-restic` with a long generated password in its `password` field. Without that password the backup cannot be read, so keep your 1Password Emergency Kit safe.
 4. Create the config and secrets files from the examples, fill in the account ID and the vault name, and restrict them:
@@ -135,7 +137,7 @@ restic's documentation for S3-compatible storage (restic 0.19) says to use `s3:h
    chmod 600 ~/.config/offload/config ~/.config/offload/secrets.env
    ```
 5. Run `offload init`, then `offload backup`, then `offload verify`.
-6. Run `offload status` (or `offload status --hash`) to see what is safe to delete from the phone.
+6. Run `offload status` to see what is backed up, then `offload status --hash` to see what is safe to delete from the phone.
 
 #### Testing
 

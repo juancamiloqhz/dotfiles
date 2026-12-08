@@ -44,6 +44,12 @@ lacks() { ! grep -qF -- "$1" <<< "$OUT" || fail "output has: $1"; }
 # The status or list line of one phone file must contain $2.
 row_has() { grep -E "^$1 " <<< "$OUT" | grep -qF -- "$2" || fail "line for $1 lacks: $2"; }
 safe_count() { has "Safe to delete from the phone: $1 files"; }
+# Plain status (no --hash) never lists files as safe to delete.
+backed_count() {
+  lacks "Safe to delete"
+  has "Backed up and verified: $1 files"
+  has "Run offload status --hash before deleting"
+}
 check_sums() { (cd "$1" && sha256sum -c --quiet SHA256SUMS) || fail "sha256sum -c in $1"; }
 
 D="$T/phone/DCIM"
@@ -137,7 +143,13 @@ safe_count 0
 row_has 100APPLE/IMG_0001.MOV "ok"
 row_has 101APPLE/IMG_0006.MOV "ok"
 has "Optimize iPhone Storage"
-ok "status before backup: nothing safe"
+expect_ok status
+backed_count 0
+expect_fail verify --subset abc
+has "--subset takes a percentage"
+expect_fail verify --subset 0%
+expect_fail verify --subset 101%
+ok "status before backup: nothing safe; plain status has no safe list; bad --subset refused"
 
 # 6. init, backup and verify against a local repository.
 if [ "$HAVE_RESTIC" -eq 1 ]; then
@@ -149,20 +161,36 @@ if [ "$HAVE_RESTIC" -eq 1 ]; then
   has "Backup done"
   restic -r "$T/restic-repo" ls latest | grep -q '\.partial' && fail ".partial file was backed up"
   rm -f "$E/.20261201_000000_IMG_9999.MOV.partial"
-  expect_ok verify
+  VERIFIED="$HOME/.local/state/offload/verified"
+  expect_ok verify --subset 50%
+  has "restic check --read-data-subset 50%"
   has "Restored copy matches SHA256SUMS"
-  grep -qE '^snapshot=[0-9a-f]{64}$' "$HOME/.local/state/offload/verified" || fail "no verified state"
-  ok "init refuses an existing repo; backup skips .partial; verify restores a file"
+  has "verified record for status was not changed"
+  [ ! -e "$VERIFIED" ] || fail "subset verify wrote the verified record"
+  expect_ok status --hash
+  safe_count 0
+  expect_ok verify
+  has "restic check --read-data)"
+  has "Restored copy matches SHA256SUMS"
+  grep -qE '^snapshot=[0-9a-f]{64}$' "$VERIFIED" || fail "no verified state"
+  cp "$VERIFIED" "$T/verified.before"
+  expect_ok verify --subset=25%
+  has "Restored copy matches SHA256SUMS"
+  cmp "$VERIFIED" "$T/verified.before" || fail "subset verify changed the verified record"
+  ok "init refuses an existing repo; backup skips .partial; subset verify leaves the record alone; verify restores a file"
 
   # 7. Imported, in the manifest, backed up and verified: safe.
   expect_ok status
-  safe_count 4
+  backed_count 4
+  row_has 100APPLE/IMG_0001.MOV "backed up (run status --hash before deleting)"
   expect_ok status --photos
-  safe_count 6
+  backed_count 6
   row_has 100APPLE/IMG_0004.JPG "not imported"
   expect_ok status --hash
   safe_count 4
-  ok "status: imported, backed up and verified files are safe"
+  row_has 100APPLE/IMG_0001.MOV "yes"
+  has "  100APPLE/IMG_0001.MOV  ("
+  ok "status: backed up and verified files; only --hash lists them as safe"
 fi
 
 # 8. A corrupted laptop copy (same size) is not safe, and --hash flags it.
@@ -174,7 +202,7 @@ printf 'X' | dd of="$F" bs=1 seek=200 conv=notrunc status=none
 if [ "$HAVE_RESTIC" -eq 1 ]; then
   expect_ok status
   row_has 101APPLE/IMG_0005.MOV "changed since"
-  safe_count 3
+  backed_count 3
 fi
 expect_fail status --hash
 row_has 101APPLE/IMG_0005.MOV "LAPTOP DIFFERS"
@@ -191,10 +219,11 @@ mkmov "$D/101APPLE/IMG_0007.MOV" 2026-12-01T09:00:00-0500 yellow
 expect_ok status
 row_has 101APPLE/IMG_0007.MOV "not imported"
 lacks "  101APPLE/IMG_0007.MOV  ("
+lacks "Safe to delete"
 ok "new phone file shows as not imported"
 
 if [ "$HAVE_RESTIC" -eq 0 ]; then
-  echo "SKIPPED: restic is not installed (sudo pacman -S restic). init, backup, verify and the safe-to-delete counts did not run."
+  echo "SKIPPED: restic is not installed (sudo pacman -S restic). init, backup, verify, verify --subset and the backed-up and safe-to-delete counts did not run."
   exit 77
 fi
 echo "offload end-to-end test passed"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # offload: copy iPhone footage into episode or vlog folders with SHA-256
 # manifests, back it up with restic, and report which phone files are safe to
-# delete. It never deletes or changes anything on the phone.
+# delete (status --hash). It never deletes or changes anything on the phone.
 # The jq programs, `bash -c` scripts and literal '$HOME' patterns use $ inside
 # single quotes on purpose.
 # shellcheck disable=SC2016
@@ -26,7 +26,7 @@ usage: offload mount | unmount
        offload status [--hash] [--photos | --no-photos]
        offload init [--yes]
        offload backup
-       offload verify
+       offload verify [--subset <N%>]
 
 import    copies the files you pick into <episode>/originals, or VLOG_ROOT/<year>
           with --vlog, as YYYYMMDD_HHMMSS_<phone name>, verifies each copy and
@@ -34,9 +34,14 @@ import    copies the files you pick into <episode>/originals, or VLOG_ROOT/<year
           EPISODES_ROOT or a path.
 manifest  adds SHA256SUMS entries for files that have none and reports entries
           that no longer match their file.
-status    shows which phone files are on the laptop, in the backup and verified,
-          and which are safe to delete. --hash also compares the contents.
+status    shows which phone files are on the laptop, in the backup and verified.
+          Only --hash, which also compares the contents, lists the files that
+          are safe to delete.
 init      creates the restic repository that backup and verify use.
+verify    reads the whole backup back (restic check --read-data) and restores
+          one file. --subset reads only N% of the data, for routine runs, and
+          does not mark the snapshot as verified. Run a full verify before a
+          big cleanup on the phone.
 
 Config: $CONFIG_FILE. Nothing on the phone is ever changed or deleted.
 EOF
@@ -823,16 +828,34 @@ do_backup() {
 }
 
 do_verify() {
-  [ $# -eq 0 ] || usage
+  local subset=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --subset) [ $# -ge 2 ] || usage; subset=$2; shift ;;
+      --subset=*) subset=${1#--subset=} ;;
+      *) usage ;;
+    esac
+    shift
+  done
+  if [ -n "$subset" ]; then
+    [[ $subset =~ ^([0-9]+(\.[0-9]+)?)%$ ]] && awk -v n="${BASH_REMATCH[1]}" 'BEGIN { exit !(n > 0 && n <= 100) }' \
+      || die "--subset takes a percentage above 0 and up to 100, like 5%."
+  fi
   restic_ready
   local -A S_SIZE=() S_MTIME=()
   echo "Reading the latest offload snapshot..."
   snapshot_index latest S_SIZE S_MTIME || die "No offload snapshot to verify. Run offload backup first."
   local snap=$SNAP_ID
   echo "Snapshot $snap"
-  echo "Reading all repository data (restic check --read-data). This downloads the whole repository."
-  if ! run_restic check --read-data; then
-    loud "restic check --read-data FAILED. Do not delete anything from the phone."
+  local check=(check --read-data)
+  if [ -n "$subset" ]; then
+    check=(check --read-data-subset "$subset")
+    echo "Reading $subset of the repository data (restic check --read-data-subset $subset)."
+  else
+    echo "Reading all repository data (restic check --read-data). This downloads the whole repository."
+  fi
+  if ! run_restic "${check[@]}"; then
+    loud "restic ${check[*]} FAILED. Do not delete anything from the phone."
     exit 1
   fi
 
@@ -857,6 +880,12 @@ do_verify() {
   fi
   echo "Restored copy matches SHA256SUMS ($got)."
 
+  # Only a full read of the data may mark a snapshot as verified for status.
+  if [ -n "$subset" ]; then
+    echo "Subset verify of snapshot $snap passed ($subset of the data read)."
+    echo "The verified record for status was not changed. Run offload verify (full) before a big cleanup on the phone."
+    return 0
+  fi
   mkdir -p "$STATE_DIR"
   local tmpf now
   now=$(date -Iseconds)
@@ -1008,6 +1037,8 @@ do_status() {
     fi
   done
   progress_done
+  # SAFE=yes: every column is ok. Without --hash the contents were not
+  # compared, so a yes is shown as "backed up", never as safe to delete.
 
   # Photos deletes both halves of a Live Photo, so both must be safe.
   local -A still_of=()
@@ -1035,11 +1066,14 @@ do_status() {
   printf '%-24s  %-19s  %8s  %-14s  %-14s  %-14s' "Phone file" "Recorded" "Size" "Laptop" "Backup" "Verified"
   if [ "$hash" -eq 1 ]; then printf '  %-14s' "Hash"; fi
   printf '  %s\n' "Safe"
+  local shown
   for ((i = 0; i < n; i++)); do
     printf '%-24s  %-19s  %8s  %-14s  %-14s  %-14s' "${PH_REL[i]}" "${W[i]}" \
       "$(human_size "${PH_SIZE[i]}")" "${LAP[i]}" "${BK[i]}" "${VF[i]}"
     if [ "$hash" -eq 1 ]; then printf '  %-14s' "${HS[i]}"; fi
-    printf '  %s\n' "${SAFE[i]}"
+    shown=${SAFE[i]}
+    if [ "$hash" -eq 0 ] && [ "$shown" = yes ]; then shown="backed up (run status --hash before deleting)"; fi
+    printf '  %s\n' "$shown"
   done
 
   local count=0 bytes=0 list=()
@@ -1050,12 +1084,13 @@ do_status() {
     list+=("  ${PH_REL[i]}  ($(human_size "${PH_SIZE[i]}"))  ->  ${COPY[i]/#$HOME/\~}")
   done
   echo
-  echo "Safe to delete from the phone: $count files ($(human_size "$bytes"))"
-  if [ "$count" -gt 0 ]; then printf '%s\n' "${list[@]}"; fi
-  if [ "$hash" -eq 0 ]; then
-    echo
-    echo "Without --hash, the phone and laptop copies are compared by name, size and date only."
-    echo "Run offload status --hash to compare their contents too (slow: it reads every file over USB)."
+  if [ "$hash" -eq 1 ]; then
+    echo "Safe to delete from the phone: $count files ($(human_size "$bytes"))"
+    if [ "$count" -gt 0 ]; then printf '%s\n' "${list[@]}"; fi
+  else
+    echo "Backed up and verified: $count files ($(human_size "$bytes"))"
+    echo "Without --hash, the phone and laptop copies are compared by name, size and date only, so this does not say which files you can delete."
+    echo "Run offload status --hash before deleting anything from the phone (slow: it reads every file over USB)."
   fi
   if [ "$mismatches" -gt 0 ]; then
     loud "$mismatches file(s) do not match SHA256SUMS. Do not delete them from the phone."
