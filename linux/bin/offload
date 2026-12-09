@@ -14,6 +14,9 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/offload"
 VERIFIED_FILE="$STATE_DIR/verified"
 LIST_LIMIT="${OFFLOAD_LIST_LIMIT:-200}"
 SECRETS_MODE="${OFFLOAD_SECRETS:-op}"
+SELF=$(realpath -e -- "${BASH_SOURCE[0]}")
+# Set by offload itself when it runs again under `op run` (see with_secrets).
+OP_MARKER=OFFLOAD_UNDER_OP_RUN
 MANIFEST=SHA256SUMS
 MANIFEST_RE='^([0-9a-fA-F]{64}) [ *](.+)$'
 
@@ -42,6 +45,9 @@ verify    reads the whole backup back (restic check --read-data) and restores
           one file. --subset reads only N% of the data, for routine runs, and
           does not mark the snapshot as verified. Run a full verify before a
           big cleanup on the phone.
+
+Commands that use the backup ask 1Password once, through op run --env-file
+SECRETS_FILE, and pass the secrets only to restic.
 
 Config: $CONFIG_FILE. Nothing on the phone is ever changed or deleted.
 EOF
@@ -128,6 +134,8 @@ load_config() {
 }
 
 # The secrets file holds 1Password references only, never the values.
+# Sets SECRET_KEYS to the variable names it lists.
+SECRET_KEYS=()
 check_secrets_file() {
   [ -f "$SECRETS_FILE" ] || die "Secrets file not found: $SECRETS_FILE (see linux/offload/secrets.env.example)."
   check_private "$SECRETS_FILE"
@@ -143,6 +151,7 @@ check_secrets_file() {
     [[ $value == op://* ]] \
       || die "$SECRETS_FILE line $n: $key is not an op:// reference. This file holds 1Password references, never secret values."
     have+="$key "
+    SECRET_KEYS+=("$key")
   done < "$SECRETS_FILE"
   local required=(RESTIC_PASSWORD)
   if [[ $REPO == s3:* ]]; then required+=(AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY); fi
@@ -160,10 +169,7 @@ restic_ready() {
   [ -n "$REPO" ] || die "Set RESTIC_REPOSITORY in $CONFIG_FILE (see linux/offload/config.example)."
   [[ $REPO != *'<'* ]] || die "Replace the placeholder in RESTIC_REPOSITORY in $CONFIG_FILE."
   case $SECRETS_MODE in
-    op)
-      need op 1password-cli
-      check_secrets_file
-      ;;
+    op) with_secrets ;;
     env)
       [ -n "${RESTIC_PASSWORD:-}${RESTIC_PASSWORD_FILE:-}${RESTIC_PASSWORD_COMMAND:-}" ] \
         || die "OFFLOAD_SECRETS=env needs RESTIC_PASSWORD in the environment."
@@ -175,26 +181,38 @@ restic_ready() {
   if [[ $REPO == s3:* ]]; then RESTIC_OPTS+=(-o "s3.region=$S3_REGION"); fi
 }
 
-# Every restic call goes through `op run`, so the secret values exist only in
-# restic's environment: never on disk and never in this shell.
+# One 1Password approval per command: the first time a command needs the
+# repository, offload runs itself again under a single `op run`, so every
+# restic call of the command shares the same secrets. An approval can time out
+# while a long upload runs, so asking again between restic calls is not safe.
+# --no-masking keeps the terminal attached (progress, gum prompts); offload
+# never prints the values. In the second run the values are unexported at
+# once, so only restic gets them, not ffprobe, jq or the other tools.
+with_secrets() {
+  need op 1password-cli
+  SECRET_KEYS=()
+  check_secrets_file
+  if [ -z "${!OP_MARKER:-}" ]; then
+    [ -z "$TMP" ] && [ "$MOUNTED_HERE" -eq 0 ] || die "internal error: with_secrets called too late."
+    export "$OP_MARKER=1"
+    exec op run --no-masking --env-file "$SECRETS_FILE" -- "$BASH" "$SELF" "${ORIG_ARGS[@]}"
+  fi
+  local key
+  for key in "${SECRET_KEYS[@]}"; do
+    [ -n "${!key:-}" ] || die "1Password did not supply $key (from $SECRETS_FILE). Is the 1Password CLI signed in?"
+    export -n "$key"
+  done
+}
+
+# Every restic call runs with the secrets in restic's environment only.
 run_restic() {
   case ${1:-} in
     forget|prune|repair|rewrite|migrate|key) die "offload never runs restic $1." ;;
   esac
-  if [ "$SECRETS_MODE" = env ]; then
-    restic "${RESTIC_OPTS[@]}" "$@"
-  else
-    op run --env-file "$SECRETS_FILE" -- restic "${RESTIC_OPTS[@]}" "$@"
-  fi
-}
-
-# Same, for file contents on stdout: op's secret masking must not touch them.
-run_restic_raw() {
-  if [ "$SECRETS_MODE" = env ]; then
-    restic "${RESTIC_OPTS[@]}" "$@"
-  else
-    op run --no-masking --env-file "$SECRETS_FILE" -- restic "${RESTIC_OPTS[@]}" "$@"
-  fi
+  (
+    if [ ${#SECRET_KEYS[@]} -gt 0 ]; then export "${SECRET_KEYS[@]}"; fi
+    exec restic "${RESTIC_OPTS[@]}" "$@"
+  )
 }
 
 JQ_HS='def hs: if . >= 1e9 then "\(. / 1e8 | floor / 10)GB" elif . >= 1e6 then "\(. / 1e5 | floor / 10)MB" elif . >= 1e3 then "\(. / 1e2 | floor / 10)kB" else "\(.)B" end;'
@@ -803,7 +821,7 @@ do_backup() {
   [ ${#roots[@]} -gt 0 ] || die "Nothing to back up: neither $EPISODES_ROOT nor $VLOG_ROOT exists."
   echo "Backing up ${roots[*]}"
   ensure_tmp
-  local tty=false rc=0 summary
+  local tty=false rc=0 summary snap
   if [ -t 2 ]; then tty=true; fi
   export RESTIC_PROGRESS_FPS="${RESTIC_PROGRESS_FPS:-1}"
   run_restic backup --json --tag offload --exclude '.*.partial' "${roots[@]}" \
@@ -818,9 +836,11 @@ do_backup() {
   esac
   [ -n "$summary" ] || die "restic backup printed no summary."
   jq -r "$JQ_SUMMARY" <<< "$summary"
+  snap=$(jq -r '.snapshot_id // empty' <<< "$summary")
   echo "Checking the repository (restic check)..."
   if ! run_restic check; then
-    loud "restic check FAILED after the backup. Run offload verify before deleting anything from the phone."
+    loud "restic check FAILED after the backup. The snapshot ${snap:0:8} was saved, but the repository was not checked."
+    loud "Run offload verify to check it before deleting anything from the phone."
     exit 1
   fi
   echo "Backup done. Run offload verify to read it back before deleting anything from the phone."
@@ -870,7 +890,7 @@ do_verify() {
     || die "No file in snapshot $snap has a SHA256SUMS entry, so there is nothing to test a restore with. Run offload manifest on the footage folders."
   pick=$(printf '%s\n' "${restorable[@]}" | shuf -n1)
   echo "Restore test: $pick ($(human_size "${S_SIZE[$pick]}"))"
-  if ! got=$(run_restic_raw dump "$snap" "$pick" | sha256sum | cut -d' ' -f1); then
+  if ! got=$(run_restic dump "$snap" "$pick" | sha256sum | cut -d' ' -f1); then
     loud "Restore test FAILED: restic dump could not read $pick."
     exit 1
   fi
@@ -971,6 +991,8 @@ do_status() {
     shift
   done
   need ffprobe ffmpeg
+  # Secrets first: in op mode this runs offload again under op run.
+  if [ -n "$REPO" ] && command -v restic >/dev/null; then restic_ready; fi
   open_phone
   if [ -z "$photos" ]; then
     photos=0
@@ -1103,6 +1125,7 @@ case "${1:-}" in
   "") usage ;;
   -h|--help|help) usage 0 ;;
 esac
+ORIG_ARGS=("$@")
 load_config
 case "$1" in
   mount)

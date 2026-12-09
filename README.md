@@ -77,7 +77,7 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 
 **Manifests:** after each verified copy, `import` appends `<sha256>  <file name>` to `SHA256SUMS` in the destination folder, so `cd <folder> && sha256sum -c SHA256SUMS` checks every file there. For footage imported before manifests existed, run `offload manifest <folder>` (an episode name means its `originals/` folder). It hashes every file in the folder (not subfolders), adds entries for files that have none, never rewrites an existing entry, and reports loudly, with a nonzero exit, when a file no longer matches its entry.
 
-**Backup:** `offload backup` runs `restic backup` of `EPISODES_ROOT` and `VLOG_ROOT` with the tag `offload`, skipping `.*.partial` files, then `restic check`. It prints the snapshot ID and a summary. offload never forgets, prunes or deletes snapshots.
+**Backup:** `offload backup` runs `restic backup` of `EPISODES_ROOT` and `VLOG_ROOT` with the tag `offload`, skipping `.*.partial` files, then `restic check`. It prints the snapshot ID and a summary. If the check fails, the snapshot is still saved: offload says so and tells you to run `offload verify`. offload never forgets, prunes or deletes snapshots.
 
 **Verify:** `offload verify` runs `restic check --read-data`, which downloads and checks the whole repository (R2 charges no egress fee, but it takes as long as the download). Then it picks a random file from the latest snapshot that has a `SHA256SUMS` entry, restores it with `restic dump` and compares its SHA-256 with the manifest. On success it writes the time and snapshot ID to `~/.local/state/offload/verified`, the record `status` uses for the Verified column.
 
@@ -118,7 +118,7 @@ AWS_SECRET_ACCESS_KEY=op://<vault>/offload-r2/secret_access_key
 RESTIC_PASSWORD=op://<vault>/offload-restic/password
 ```
 
-Every restic call runs as `op run --env-file "$SECRETS_FILE" -- restic ...`, so the values exist only in restic's environment: never on disk and never in your shell. offload refuses a secrets file with a line that is not an `op://` reference. The 1Password CLI must be signed in, for example through the desktop app (Settings → Developer → Integrate with 1Password CLI).
+Each command that uses the repository (`init`, `backup`, `verify`, `status`) asks 1Password once. offload checks its arguments, then runs itself again as `op run --no-masking --env-file "$SECRETS_FILE" -- offload ...`, so all restic calls of that command share one approval. This matters for `backup`: an approval asked for after a long upload can time out. In that second run, offload unexports the values at once and passes them only to restic, so ffprobe, jq and the other tools never see them. The values are never written to disk or printed, and they never reach your shell. `--no-masking` keeps the terminal attached for progress and prompts. offload refuses a secrets file with a line that is not an `op://` reference. The 1Password CLI must be signed in, for example through the desktop app (Settings → Developer → Integrate with 1Password CLI).
 
 #### Cloudflare R2
 

@@ -222,6 +222,101 @@ lacks "  101APPLE/IMG_0007.MOV  ("
 lacks "Safe to delete"
 ok "new phone file shows as not imported"
 
+# Fake tools for the 1Password tests. The fake op logs each call and supplies
+# a value for every op:// line of the env file; nothing talks to 1Password.
+mkdir -p "$T/fake-op" "$T/fail-check"
+cat > "$T/fake-op/op" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$FAKE_OP_LOG"
+[ "$1" = run ] || exit 1
+shift
+envfile=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --env-file) envfile=$2; shift 2 ;;
+    --no-masking) shift ;;
+    --) shift; break ;;
+    *) exit 1 ;;
+  esac
+done
+while IFS= read -r line; do
+  case $line in
+    RESTIC_PASSWORD=op://*) export RESTIC_PASSWORD=offload-test-only ;;
+    [A-Z]*=op://*) export "${line%%=*}=fake-value" ;;
+  esac
+done < "$envfile"
+exec "$@"
+EOF
+# jq stand-in that records whether it was given the restic password.
+cat > "$T/fake-op/jq" <<EOF
+#!/usr/bin/env bash
+if [ -n "\${RESTIC_PASSWORD:-}" ]; then echo leaked >> "$T/leaked"; fi
+exec $(command -v jq) "\$@"
+EOF
+# restic stand-in whose check always fails.
+cat > "$T/fail-check/restic" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do if [ "\$a" = check ]; then echo "fake check failure" >&2; exit 1; fi; done
+exec $(command -v restic) "\$@"
+EOF
+chmod +x "$T/fake-op/op" "$T/fake-op/jq" "$T/fail-check/restic"
+printf 'RESTIC_PASSWORD=op://test-vault/offload-restic/password\n' > "$HOME/.config/offload/secrets.env"
+chmod 600 "$HOME/.config/offload/secrets.env"
+export FAKE_OP_LOG="$T/op.log"
+# Run offload in 1Password mode with the fake op, and no password in the environment.
+run_op() {
+  : > "$FAKE_OP_LOG"
+  set +e
+  OUT=$(env -u RESTIC_PASSWORD OFFLOAD_SECRETS=op PATH="$T/fake-op:$PATH" "$OFFLOAD" "$@" < /dev/null 2>&1)
+  RC=$?
+  set -e
+}
+op_calls() { [ "$(wc -l < "$FAKE_OP_LOG")" -eq "$1" ] || fail "expected $1 op call(s), got: $(cat "$FAKE_OP_LOG")"; }
+
+# Put back the copy corrupted in step 8, so later backups hold good data.
+cp --preserve=timestamps "$D/101APPLE/IMG_0005.MOV" "$F"
+check_sums "$E"
+
+if [ "$HAVE_RESTIC" -eq 1 ]; then
+  # 10. One 1Password approval per command, and only restic sees the values.
+  run_op backup
+  [ "$RC" -eq 0 ] || fail "op backup exited $RC"
+  has "Backup done"
+  op_calls 1
+  grep -q -- '--env-file' "$FAKE_OP_LOG" || fail "op run without --env-file"
+  run_op verify --subset 50%
+  [ "$RC" -eq 0 ] || fail "op verify exited $RC"
+  has "Restored copy matches SHA256SUMS"
+  op_calls 1
+  run_op status
+  [ "$RC" -eq 0 ] || fail "op status exited $RC"
+  has "Backup: latest offload snapshot"
+  op_calls 1
+  lacks "offload-test-only"
+  [ ! -e "$T/leaked" ] || fail "a tool other than restic got the restic password"
+  run_op verify --subset abc
+  [ "$RC" -ne 0 ] || fail "bad --subset accepted"
+  op_calls 0
+  set +e
+  OUT=$(env -u RESTIC_PASSWORD OFFLOAD_SECRETS=op OFFLOAD_UNDER_OP_RUN=1 PATH="$T/fake-op:$PATH" "$OFFLOAD" verify < /dev/null 2>&1)
+  RC=$?
+  set -e
+  [ "$RC" -ne 0 ] || fail "verify ran without a password"
+  has "1Password did not supply RESTIC_PASSWORD"
+  ok "1Password mode: one op run per command, secrets only in restic's environment"
+
+  # 11. A failed check after the backup says the snapshot was saved.
+  set +e
+  OUT=$(PATH="$T/fail-check:$PATH" "$OFFLOAD" backup < /dev/null 2>&1)
+  RC=$?
+  set -e
+  [ "$RC" -ne 0 ] || fail "backup with a failed check exited 0"
+  has "was saved"
+  has "Run offload verify"
+  ok "failed check after backup: snapshot saved, run offload verify"
+fi
+
 if [ "$HAVE_RESTIC" -eq 0 ]; then
   echo "SKIPPED: restic is not installed (sudo pacman -S restic). init, backup, verify, verify --subset and the backed-up and safe-to-delete counts did not run."
   exit 77
