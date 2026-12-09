@@ -385,6 +385,63 @@ if [ "$HAVE_RESTIC" -eq 1 ]; then
   ok "restore: latest or --snapshot, --path, --to, no overwrite, mtime, manifest check"
 fi
 
+# 14. import --from: a downloads folder, named by the embedded recording time.
+DL="$T/downloads"
+mkdir -p "$DL/sub"
+mkmov "$DL/IMG_0101.MOV" 2026-11-25T14:20:05-0500 purple
+ffmpeg -v error -nostdin -f lavfi -i color=c=gray:s=16x16:d=0.2 -c:v mpeg4 -y "$DL/sub/IMG_0102.MP4"
+ffmpeg -v error -nostdin -f lavfi -i color=c=cyan:s=16x16 -frames:v 1 -y "$DL/IMG_0103.JPG"
+exiftool -q -overwrite_original '-DateTimeOriginal=2026:11:26 09:00:00' '-OffsetTimeOriginal=-05:00' "$DL/IMG_0103.JPG"
+cp "$DL/IMG_0101.MOV" "$DL/._IMG_0101.MOV"   # macOS metadata file: skipped
+printf 'not footage\n' > "$DL/notes.txt"
+# Browser downloads carry the download time.
+touch -d '2026-12-08 10:00:00' "$DL/IMG_0101.MOV" "$DL/IMG_0103.JPG"
+touch -d '2026-12-08 10:05:00' "$DL/sub/IMG_0102.MP4"
+snap_dl() { (cd "$DL" && find . -printf '%P %s %T@ %m\n' | sort && find . -type f -exec sha256sum {} + | sort); }
+snap_dl > "$T/dl.before"
+expect_ok import E001-test --from "$DL" --list
+has "IMG_0101.MOV"
+has "sub/IMG_0102.MP4"
+lacks "._IMG_0101"
+lacks "IMG_0103"
+expect_ok import E001-test --from "$DL" --photos --all
+cmp "$DL/IMG_0101.MOV" "$E/20261125_142005_IMG_0101.MOV"
+[ "$(stat -c %Y "$E/20261125_142005_IMG_0101.MOV")" = "$(date -d 2026-11-25T14:20:05-0500 +%s)" ] \
+  || fail "--from video copy does not have the recording time as mtime"
+cmp "$DL/IMG_0103.JPG" "$E/20261126_090000_IMG_0103.JPG"
+[ "$(stat -c %Y "$E/20261126_090000_IMG_0103.JPG")" = "$(date -d '2026-11-26 09:00:00 -05:00' +%s)" ] \
+  || fail "--from photo copy does not have the recording time as mtime"
+cmp "$DL/sub/IMG_0102.MP4" "$E/20261208_100500_IMG_0102.MP4"
+[ "$(stat -c %Y "$E/20261208_100500_IMG_0102.MP4")" = "$(stat -c %Y "$DL/sub/IMG_0102.MP4")" ] \
+  || fail "--from fallback copy does not keep the file time"
+has "Warning: sub/IMG_0102.MP4 has no recording time in its metadata"
+has "may be the download time"
+lacks "Warning: IMG_0101.MOV"
+lacks "notes.txt"
+has "| Source file | Saved as |"
+has "| IMG_0101.MOV | 20261125_142005_IMG_0101.MOV | 2026-11-25 14:20:05 |"
+has "Nothing in $DL was changed or deleted."
+check_sums "$E"
+cp "$E/SHA256SUMS" "$T/sums.before"
+expect_ok import E001-test --from "$DL" --photos --all
+has "IMG_0101.MOV: skipped (already in originals)"
+cmp "$E/SHA256SUMS" "$T/sums.before"
+expect_ok import E001-test --from "$DL" --list
+row_has IMG_0101.MOV "✓ imported"
+expect_ok import --vlog --from "$DL" --files IMG_0101.MOV
+cmp "$DL/IMG_0101.MOV" "$HOME/vlog/2026/20261125_142005_IMG_0101.MOV"
+check_sums "$HOME/vlog/2026"
+snap_dl > "$T/dl.after"
+cmp "$T/dl.before" "$T/dl.after" || fail "import --from changed the source folder"
+expect_fail import E001-test --from "$T/no-such-folder" --list
+has "Folder not found"
+expect_fail import E001-test --from "$E" --list
+has "Import from a folder outside"
+expect_fail import E001-test --from "$T" --list
+has "Import from a folder outside"
+[ -z "$(find "$T/episodes" "$HOME/vlog" -name '.*.partial')" ] || fail ".partial left behind"
+ok "import --from: embedded recording time, fallback warning, skip, vlog, source untouched"
+
 if [ "$HAVE_RESTIC" -eq 0 ]; then
   echo "SKIPPED: restic is not installed (sudo pacman -S restic). init, backup, verify, verify --subset and the backed-up and safe-to-delete counts did not run."
   exit 77

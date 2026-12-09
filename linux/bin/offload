@@ -23,8 +23,8 @@ MANIFEST_RE='^([0-9a-fA-F]{64}) [ *](.+)$'
 usage() {
   cat >&2 <<EOF
 usage: offload mount | unmount
-       offload import <episode> [--photos | --no-photos] [--all | --files <name,...> | --list]
-       offload import --vlog [--photos | --no-photos] [--all | --files <name,...> | --list]
+       offload import <episode> [--from <dir>] [--photos | --no-photos] [--all | --files <name,...> | --list]
+       offload import --vlog [--from <dir>] [--photos | --no-photos] [--all | --files <name,...> | --list]
        offload manifest <folder>...
        offload status [--hash] [--photos | --no-photos]
        offload init [--yes]
@@ -37,7 +37,9 @@ usage: offload mount | unmount
 import    copies the files you pick into <episode>/originals, or VLOG_ROOT/<year>
           with --vlog, as YYYYMMDD_HHMMSS_<phone name>, verifies each copy and
           adds its SHA-256 to SHA256SUMS. <episode> is a folder name under
-          EPISODES_ROOT or a path.
+          EPISODES_ROOT or a path. --from <dir> imports from a folder on the
+          laptop instead of the phone, for example originals downloaded from
+          iCloud.com; the files there are only read.
 manifest  adds SHA256SUMS entries for files that have none and reports entries
           that no longer match their file.
 status    shows which phone files are on the laptop, in the backup and verified.
@@ -361,8 +363,9 @@ PH_REL=() PH_SIZE=() PH_EPOCH=() PH_KIND=()
 scan_phone() {
   local photos=$1 all epoch size rel kind
   PH_REL=() PH_SIZE=() PH_EPOCH=() PH_KIND=()
-  all=$(find "$PHONE_DCIM" -type f \( -iname '*.mov' -o -iname '*.mp4' -o -iname '*.heic' \
-          -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \) \
+  # Hidden files are skipped, such as the ._ files macOS leaves next to copies.
+  all=$(find "$PHONE_DCIM" -mindepth 1 -name '.*' -prune -o -type f \( -iname '*.mov' -o -iname '*.mp4' \
+          -o -iname '*.heic' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \) \
           -printf '%T@\t%s\t%P\n' | sort -rn)
   local -A still=()
   while IFS=$'\t' read -r epoch size rel; do
@@ -399,37 +402,51 @@ warn_no_exiftool() {
   fi
 }
 
-# Recording date as YYYYMMDD_HHMMSS in the time zone where it was recorded.
-recorded_at() {
-  local f="$1" t
+# Recording time of a file. Sets REC_WHEN to YYYYMMDD_HHMMSS in the time zone
+# where it was recorded, REC_EPOCH to the moment as seconds since 1970 (empty
+# if that is not known), and REC_FROM to "metadata" or "file time".
+REC_WHEN="" REC_EPOCH="" REC_FROM=""
+recorded_info() {
+  local f="$1" t off
+  REC_EPOCH="" REC_FROM=metadata
   case "${f,,}" in
     *.mov|*.mp4)
       # Apple's tag keeps the local recording time, e.g. 2026-11-13T09:59:17-0500.
       t=$(ffprobe -v error -show_entries format_tags=com.apple.quicktime.creationdate \
             -of default=nw=1:nk=1 "$f" < /dev/null 2>/dev/null || true)
       if [[ $t =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2}) ]]; then
-        printf '%s%s%s_%s%s%s\n' "${BASH_REMATCH[@]:1:6}"
+        REC_WHEN=$(printf '%s%s%s_%s%s%s' "${BASH_REMATCH[@]:1:6}")
+        REC_EPOCH=$(date -d "$t" +%s 2>/dev/null || true)
         return
       fi
       t=$(ffprobe -v error -show_entries format_tags=creation_time \
             -of default=nw=1:nk=1 "$f" < /dev/null 2>/dev/null || true)
-      if [ -n "$t" ] && date -d "$t" +%Y%m%d_%H%M%S 2>/dev/null; then
+      if [ -n "$t" ] && REC_WHEN=$(date -d "$t" +%Y%m%d_%H%M%S 2>/dev/null); then
+        REC_EPOCH=$(date -d "$t" +%s)
         return
       fi
       ;;
     *)
       if command -v exiftool >/dev/null; then
-        t=$(exiftool -s3 -d '%Y%m%d_%H%M%S' -DateTimeOriginal "$f" < /dev/null 2>/dev/null || true)
-        if [[ $t =~ ^[0-9]{8}_[0-9]{6}$ ]]; then
-          echo "$t"
+        # Two lines: the date and its UTC offset, or "-" when missing.
+        { IFS= read -r t; IFS= read -r off; } < <(exiftool -s3 -f -d '%Y-%m-%d %H:%M:%S' \
+          -DateTimeOriginal -OffsetTimeOriginal "$f" < /dev/null 2>/dev/null || true) || true
+        if [[ ${t:-} =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})\ ([0-9]{2}):([0-9]{2}):([0-9]{2})$ ]]; then
+          REC_WHEN=$(printf '%s%s%s_%s%s%s' "${BASH_REMATCH[@]:1:6}")
+          # Without an offset, the time is read in the laptop's time zone.
+          if [[ ${off:-} =~ ^[+-][0-9]{2}:[0-9]{2}$ ]]; then t="$t $off"; fi
+          REC_EPOCH=$(date -d "$t" +%s 2>/dev/null || true)
           return
         fi
       fi
       ;;
   esac
-  # Fallback: the file's modification time on the phone.
-  date -r "$f" +%Y%m%d_%H%M%S
+  # Fallback: the file's modification time.
+  REC_WHEN=$(date -r "$f" +%Y%m%d_%H%M%S)
+  REC_FROM="file time"
 }
+
+recorded_at() { recorded_info "$1"; printf '%s\n' "$REC_WHEN"; }
 
 # --- Laptop and manifests ----------------------------------------------------
 
@@ -613,10 +630,12 @@ copy_with_progress() {
 }
 
 do_import() {
-  local target="" vlog=0 photos="" mode="" wanted="" list_only=0
+  local target="" vlog=0 photos="" mode="" wanted="" list_only=0 from=""
   while [ $# -gt 0 ]; do
     case $1 in
       --vlog) vlog=1 ;;
+      --from) [ $# -ge 2 ] || usage; from=$2; shift ;;
+      --from=*) from=${1#--from=} ;;
       --photos) photos=1 ;;
       --no-photos) photos=0 ;;
       --all) mode=all ;;
@@ -659,7 +678,24 @@ do_import() {
     label=$(basename "$episode")
   fi
 
-  open_phone
+  # The source: the phone's DCIM folder, or a folder on the laptop (--from).
+  local source_name="the phone" src_col="Phone file" r
+  if [ -n "$from" ]; then
+    [ -d "$from" ] || die "Folder not found: $from"
+    PHONE_DCIM=$(realpath -e -- "$from")
+    while IFS= read -r r; do
+      case "$PHONE_DCIM/" in
+        "$r"/*) die "$from is inside $r. Import from a folder outside EPISODES_ROOT and VLOG_ROOT." ;;
+      esac
+      case "$r/" in
+        "$PHONE_DCIM"/*) die "$from contains $r. Import from a folder outside EPISODES_ROOT and VLOG_ROOT." ;;
+      esac
+    done < <(laptop_roots)
+    source_name=$PHONE_DCIM
+    src_col="Source file"
+  else
+    open_phone
+  fi
   if [ -z "$photos" ]; then
     photos=0
     if [ "$interactive" -eq 1 ] && wants_photos; then photos=1; fi
@@ -686,7 +722,7 @@ do_import() {
       "$(date -d "@${PH_EPOCH[i]}" '+%b %d %H:%M')" "$(human_size "${PH_SIZE[i]}")" "${PH_KIND[i]}" "$mark")")
   done
   if [ "$n" -eq 0 ]; then
-    echo "No matching files on the phone."
+    if [ -n "$from" ]; then echo "No matching files in $source_name."; else echo "No matching files on the phone."; fi
     exit 0
   fi
   if [ "$list_only" -eq 1 ]; then
@@ -730,8 +766,9 @@ do_import() {
       ;;
   esac
 
-  # Plan each copy: source, final name, recording date, size, destination.
-  local plan=() total=0 src when final dest size
+  # Plan each copy: source, final name, recording date, size, destination,
+  # and the modification time to give the copy (from --from only).
+  local plan=() total=0 src when final dest size epoch
   local -A planned=()
   for i in "${picked[@]}"; do
     [ -z "${planned[$i]:-}" ] || continue
@@ -739,11 +776,22 @@ do_import() {
     rel=${PH_REL[i]}
     src="$PHONE_DCIM/$rel"
     base=${rel##*/}
-    when=$(recorded_at "$src")
+    recorded_info "$src"
+    when=$REC_WHEN
+    epoch=""
+    # A downloaded file's modification time is usually the download time, so
+    # a --from copy gets the recording time instead, when the file has one.
+    if [ -n "$from" ]; then
+      if [ "$REC_FROM" = metadata ]; then
+        epoch=$REC_EPOCH
+      else
+        warn "$rel has no recording time in its metadata. It is named by its file time ($(date -r "$src" '+%Y-%m-%d %H:%M:%S')), which may be the download time."
+      fi
+    fi
     final="${when}_${base}"
     if [ "$vlog" -eq 1 ]; then dest="$VLOG_ROOT/${when:0:4}"; else dest=$base_dir; fi
     size=${PH_SIZE[i]}
-    plan+=("$src"$'\t'"$final"$'\t'"$when"$'\t'"$size"$'\t'"$dest")
+    plan+=("$src"$'\t'"$final"$'\t'"$when"$'\t'"$size"$'\t'"$dest"$'\t'"$epoch")
     total=$((total + size))
     echo "  $base  ->  ${dest##*/}/$final  ($(human_size "$size"))"
   done
@@ -761,7 +809,7 @@ do_import() {
   ensure_tmp
   local results=() sumfile="$TMP/sum" src_sum dst_sum status line saved failed=0
   for line in "${plan[@]}"; do
-    IFS=$'\t' read -r src final when size dest <<< "$line"
+    IFS=$'\t' read -r src final when size dest epoch <<< "$line"
     base=${src##*/}
     if [ "$vlog" -eq 1 ]; then saved="${dest##*/}/$final"; else saved=$final; fi
     mkdir -p "$dest"
@@ -779,7 +827,7 @@ do_import() {
         fi
         dst_sum=$(cut -d' ' -f1 "$sumfile")
         if [ "$src_sum" = "$dst_sum" ]; then
-          touch -r "$src" "$PARTIAL"
+          if [ -n "$epoch" ]; then touch -d "@$epoch" "$PARTIAL"; else touch -r "$src" "$PARTIAL"; fi
           mv -n "$PARTIAL" "$dest/$final" || true
           if [ -e "$PARTIAL" ]; then
             # Another copy appeared meanwhile; mv -n left it alone.
@@ -810,11 +858,15 @@ do_import() {
   echo
   if [ "$vlog" -eq 1 ]; then echo "Summary:"; else echo "Summary for media.md:"; fi
   echo
-  echo "| Phone file | Saved as | Recorded | Size | Check |"
+  echo "| $src_col | Saved as | Recorded | Size | Check |"
   echo "| --- | --- | --- | --- | --- |"
   printf '%s\n' "${results[@]}"
   echo
-  echo "Nothing was deleted from the phone."
+  if [ -n "$from" ]; then
+    echo "Nothing in $source_name was changed or deleted."
+  else
+    echo "Nothing was deleted from the phone."
+  fi
   return "$failed"
 }
 
