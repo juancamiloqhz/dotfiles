@@ -31,6 +31,8 @@ usage: offload mount | unmount
        offload backup
        offload verify [--subset <N%>]
        offload find <name>
+       offload restore <name> [--snapshot <ID>] [--to <dir>]
+       offload restore --path <path> [--snapshot <ID>] [--to <dir>]
 
 import    copies the files you pick into <episode>/originals, or VLOG_ROOT/<year>
           with --vlog, as YYYYMMDD_HHMMSS_<phone name>, verifies each copy and
@@ -49,6 +51,11 @@ verify    reads the whole backup back (restic check --read-data) and restores
 find      lists the files in the offload snapshots whose name contains <name>
           (any case), with the newest snapshot that has each version, and
           whether that path is on the laptop now.
+restore   writes one file from a snapshot (default: the latest offload
+          snapshot) to <dir>/<today>/<name> (default dir: ~/Restore), with its
+          backed-up modification time, and compares it with SHA256SUMS. It
+          never overwrites a file. If several files match, it asks which one
+          on a terminal; otherwise use a longer name or --path.
 
 Commands that use the backup ask 1Password once, through op run --env-file
 SECRETS_FILE, and pass the secrets only to restic.
@@ -250,16 +257,18 @@ JQ_FIND='($snaps[0] | map({key: .id, value: .}) | from_entries) as $s
 | sort_by(.v.path, .v.time)
 | .[] | [.v.short, (.v.time[0:16] | sub("T"; " ")), .n, .v.size, .v.path] | @tsv'
 
-# A restic find pattern for file names that contain $1. Glob characters are
-# escaped, so the name is matched literally.
-name_pattern() {
+# $1 with restic's glob characters escaped, so it matches literally.
+glob_escape() {
   local n=$1
   n=${n//\\/\\\\}
   n=${n//\*/\\*}
   n=${n//\?/\\?}
   n=${n//\[/\\[}
-  printf '*%s*' "$n"
+  printf '%s' "$n"
 }
+
+# A restic find pattern for file names that contain $1.
+name_pattern() { printf '*%s*' "$(glob_escape "$1")"; }
 
 # Load the files of a snapshot ("latest" offload snapshot, or an ID) into two
 # associative arrays, path -> size and path -> mtime. Sets SNAP_ID.
@@ -967,6 +976,122 @@ do_find() {
   done < "$TMP/find.tsv"
   echo
   echo "$count file version(s). Snapshot is the newest snapshot that has that version; Snaps counts the snapshots that do."
+  echo "Restore one with: offload restore <name> [--snapshot <ID>]"
+}
+
+# --- restore -----------------------------------------------------------------
+
+do_restore() {
+  local name="" exact="" spec=latest to="$HOME/Restore"
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --snapshot) [ $# -ge 2 ] || usage; spec=$2; shift ;;
+      --snapshot=*) spec=${1#--snapshot=} ;;
+      --to) [ $# -ge 2 ] || usage; to=$2; shift ;;
+      --to=*) to=${1#--to=} ;;
+      --path) [ $# -ge 2 ] || usage; exact=$2; shift ;;
+      --path=*) exact=${1#--path=} ;;
+      -*) usage ;;
+      *) [ -z "$name" ] || usage; name=$1 ;;
+    esac
+    shift
+  done
+  if [ -n "$name" ] && [ -n "$exact" ]; then die "Give a name or --path, not both."; fi
+  [ -n "$name$exact" ] || usage
+  if [ -n "$name" ] && [[ $name == */* ]]; then die "Give a file name or part of one, or the full path with --path."; fi
+  if [ -n "$exact" ] && [[ $exact != /* ]]; then die "--path takes the full path, as offload find prints it."; fi
+  [ "$spec" = latest ] || [[ $spec =~ ^[0-9a-f]{4,64}$ ]] || die "--snapshot takes a snapshot ID, as offload find prints it."
+  [ -n "$to" ] || usage
+  to=$(realpath -m -- "$to")
+  restic_ready
+  ensure_tmp
+
+  # The snapshot: its full ID, short ID and time.
+  local snaps=(snapshots --json)
+  if [ "$spec" = latest ]; then snaps+=(--tag offload); else snaps+=("$spec"); fi
+  run_restic "${snaps[@]}" > "$TMP/snaps.json" 2> "$TMP/snaps.err" || true
+  local snap short stime
+  IFS=$'\t' read -r snap short stime < <(jq -r "$JQ_EPOCH"'
+    if type == "array" and length > 0 then max_by(.time | epoch) | [.id, .short_id, (.time[0:16] | sub("T"; " "))] | @tsv
+    else empty end' "$TMP/snaps.json" 2>/dev/null) || true
+  if [ -z "${snap:-}" ]; then
+    cat "$TMP/snaps.err" >&2
+    if [ "$spec" = latest ]; then die "No offload snapshot in $REPO. Run offload backup first."; fi
+    die "Snapshot $spec not found in $REPO. offload find lists snapshot IDs."
+  fi
+
+  # The matching files in that snapshot.
+  local args=(find --json --snapshot "$snap")
+  if [ -n "$exact" ]; then
+    args+=("$(glob_escape "${exact##*/}")")
+  else
+    args+=(--ignore-case "$(name_pattern "$name")")
+  fi
+  run_restic "${args[@]}" > "$TMP/find.json" || die "restic find failed."
+  local -a lines=()
+  mapfile -t lines < <(jq -r --arg p "$exact" '.[] | .matches[] | select(.type == "file")
+    | select($p == "" or .path == $p) | [.path, (.size // 0), .mtime] | @tsv' "$TMP/find.json")
+  local what="whose name contains \"$name\""
+  if [ -n "$exact" ]; then what=$exact; fi
+  [ ${#lines[@]} -gt 0 ] || die "No file $what in snapshot $short ($stime)."
+
+  local path size mtime i line choice
+  if [ ${#lines[@]} -gt 1 ]; then
+    local -a labels=()
+    local -A pick=()
+    for i in "${!lines[@]}"; do
+      IFS=$'\t' read -r path size mtime <<< "${lines[i]}"
+      line=$(printf '%8s  %s' "$(human_size "$size")" "$path")
+      labels+=("$line")
+      pick[$line]=$i
+    done
+    if [ -t 0 ] && [ -t 1 ] && command -v gum >/dev/null; then
+      choice=$(gum choose --height 20 --header "${#lines[@]} files in snapshot $short match. Pick one to restore (esc = cancel)" \
+        "${labels[@]}") || true
+      if [ -z "$choice" ]; then echo "Nothing selected."; exit 0; fi
+      lines=("${lines[${pick[$choice]}]}")
+    else
+      echo "${#lines[@]} files $what are in snapshot $short ($stime):" >&2
+      printf '  %s\n' "${labels[@]}" >&2
+      die "Use a longer name, or the full path with --path <path>."
+    fi
+  fi
+  IFS=$'\t' read -r path size mtime <<< "${lines[0]}"
+
+  local base=${path##*/} out_dir target free got want dir=${path%/*}
+  out_dir="$to/$(date +%F)"
+  target="$out_dir/$base"
+  [ ! -e "$target" ] && [ ! -L "$target" ] \
+    || die "$target already exists. offload never overwrites a file: move it away or use --to <dir>."
+  mkdir -p -- "$out_dir"
+  free=$(df --output=avail -B1 "$out_dir" | tail -n1)
+  [ "$size" -le "$free" ] || die "Not enough space in $out_dir: need $(human_size "$size"), free $(human_size "$free")."
+
+  echo "Restoring $path ($(human_size "$size")) from snapshot $short ($stime)"
+  PARTIAL=$(mktemp --suffix=.partial "$out_dir/.$base.XXXXXX")
+  run_restic dump "$snap" "$path" > "$PARTIAL" || die "restic dump could not read $path. Nothing was restored."
+  [ "$(stat -c %s "$PARTIAL")" = "$size" ] || die "The restored copy of $path has the wrong size. Nothing was restored."
+  got=$(sha256sum < "$PARTIAL" | cut -d' ' -f1)
+  touch -d "$mtime" "$PARTIAL"
+  mv -n "$PARTIAL" "$target" || true
+  if [ -e "$PARTIAL" ]; then die "$target appeared while restoring. It was not overwritten."; fi
+  PARTIAL=""
+  echo "Restored to $target (modification time $(date -r "$target" '+%Y-%m-%d %H:%M:%S'), as backed up)"
+
+  if [ ! -f "$dir/$MANIFEST" ]; then
+    echo "No manifest entry: $dir/$MANIFEST does not exist on the laptop. SHA-256 of the restored file: $got"
+    return 0
+  fi
+  want=$(manifest_get "$dir" "$base")
+  if [ -z "$want" ]; then
+    echo "No manifest entry: $dir/$MANIFEST does not list $base. SHA-256 of the restored file: $got"
+  elif [ "$want" = "$got" ]; then
+    echo "Matches the SHA256SUMS entry in $dir ($got)."
+  else
+    loud "MISMATCH: the restored file has SHA-256 $got, but $dir/$MANIFEST lists $want."
+    loud "The restored file was kept at $target. Do not trust it, or the manifest, until you know why."
+    exit 1
+  fi
 }
 
 # --- status ------------------------------------------------------------------
@@ -1193,5 +1318,6 @@ case "$1" in
   backup) shift; do_backup "$@" ;;
   verify) shift; do_verify "$@" ;;
   find) shift; do_find "$@" ;;
+  restore) shift; do_restore "$@" ;;
   *) usage ;;
 esac

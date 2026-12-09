@@ -336,6 +336,53 @@ if [ "$HAVE_RESTIC" -eq 1 ]; then
   [ "$RC" -eq 0 ] || fail "op find exited $RC"
   op_calls 1
   ok "find: case-insensitive, literal names, laptop state, clear miss"
+
+  # 13. restore: one file, never overwriting, with its mtime and a manifest check.
+  R="$HOME/Restore/$(date +%F)"
+  expect_fail restore img_000
+  has "files whose name contains \"img_000\" are in snapshot"
+  has "20261113_095917_IMG_0001.MOV"
+  has "--path"
+  [ ! -e "$HOME/Restore" ] || [ -z "$(find "$HOME/Restore" -type f)" ] || fail "restore wrote a file for an ambiguous name"
+  expect_ok restore 20261120_184500_img_0005
+  cmp "$D/101APPLE/IMG_0005.MOV" "$R/20261120_184500_IMG_0005.MOV"
+  [ "$(stat -c %Y "$R/20261120_184500_IMG_0005.MOV")" = "$(stat -c %Y "$D/101APPLE/IMG_0005.MOV")" ] \
+    || fail "restore did not set the backed-up modification time"
+  has "Matches the SHA256SUMS entry in $E"
+  printf 'keep me' > "$R/20261120_184500_IMG_0005.MOV"
+  expect_fail restore 20261120_184500_img_0005
+  has "already exists"
+  [ "$(cat "$R/20261120_184500_IMG_0005.MOV")" = "keep me" ] || fail "restore overwrote a file"
+  expect_ok restore 'deleted [1]' --to "$T/restored"
+  [ "$(cat "$T/restored/$(date +%F)/Notes-Deleted [1].txt")" = "gone soon" ] || fail "deleted file not restored"
+  has "No manifest entry"
+  first=$(restic -r "$T/restic-repo" snapshots --json | jq -r '.[0].short_id')
+  expect_ok restore --path "$E/20261113_095917_IMG_0001.MOV" --snapshot "$first" --to "$T/restored"
+  has "from snapshot $first"
+  cmp "$D/100APPLE/IMG_0001.MOV" "$T/restored/$(date +%F)/20261113_095917_IMG_0001.MOV"
+  expect_fail restore 'deleted [1]' --snapshot "$first" --to "$T/restored2"
+  has "No file whose name contains"
+  expect_fail restore --path "$E/IMG_0001.MOV"
+  has "No file $E/IMG_0001.MOV in snapshot"
+  expect_fail restore img_0001 --snapshot deadbeef
+  has "Snapshot deadbeef not found"
+  expect_fail restore img_0001 --snapshot 'latest;x'
+  has "--snapshot takes a snapshot ID"
+  expect_fail restore no-such-clip
+  has "No file whose name contains \"no-such-clip\""
+  # A manifest entry that disagrees with the backup is reported, and the file kept.
+  cp "$V/SHA256SUMS" "$T/vsums.before"
+  printf '%064d  20251231_233000_IMG_0002.MOV\n' 0 > "$V/SHA256SUMS"
+  expect_fail restore 20251231_233000_IMG_0002 --to "$T/restored3"
+  has "MISMATCH"
+  [ -f "$T/restored3/$(date +%F)/20251231_233000_IMG_0002.MOV" ] || fail "mismatching restore not kept"
+  cp "$T/vsums.before" "$V/SHA256SUMS"
+  run_op restore 20251231_233000_IMG_0002 --to "$T/restored4"
+  [ "$RC" -eq 0 ] || fail "op restore exited $RC"
+  has "Matches the SHA256SUMS entry in $V"
+  op_calls 1
+  [ -z "$(find "$HOME/Restore" "$T"/restored* -name '*.partial')" ] || fail ".partial left behind by restore"
+  ok "restore: latest or --snapshot, --path, --to, no overwrite, mtime, manifest check"
 fi
 
 if [ "$HAVE_RESTIC" -eq 0 ]; then
