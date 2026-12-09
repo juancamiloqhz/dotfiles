@@ -69,6 +69,7 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 | `offload init`                 | Creates the restic repository (asks first, refuses if one exists)                                |
 | `offload backup`               | Backs up `EPISODES_ROOT` and `VLOG_ROOT`, then runs a quick `restic check`                       |
 | `offload verify [--subset <N%>]` | Reads the whole backup back (or N% of it) and test-restores one file                         |
+| `offload find <name>`          | Lists the backed-up files whose name contains `<name>` (any case) and whether they are still on the laptop |
 | `offload status [--hash]`      | Lists every phone file: on the laptop, in the backup and verified. Only `--hash` lists the files that are safe to delete |
 
 `import` and `status` mount the phone if it isn't mounted and unmount it when they finish.
@@ -82,6 +83,8 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 **Verify:** `offload verify` runs `restic check --read-data`, which downloads and checks the whole repository (R2 charges no egress fee, but it takes as long as the download). Then it picks a random file from the latest snapshot that has a `SHA256SUMS` entry, restores it with `restic dump` and compares its SHA-256 with the manifest. On success it writes the time and snapshot ID to `~/.local/state/offload/verified`, the record `status` uses for the Verified column.
 
 `offload verify --subset 5%` is for routine runs: it runs `restic check --read-data-subset 5%`, which reads a random 5% of the data, then does the same restore test. It reports the result but never changes the verified record, so it cannot make a file look safe to delete. **Run a full `offload verify` before any big deletion from the phone.**
+
+**Find:** `offload find <name>` runs `restic find --ignore-case` over the offload snapshots and lists every file whose name contains `<name>`, for example `offload find img_0412`. `<name>` is matched literally, so `*` and `[` are ordinary characters. Each version of a file (same path, size and modification time) is listed once, with the newest snapshot that has it, the backup time, how many snapshots have it, its size, and whether that path is on the laptop now (`exists`, `size differs` or `missing`). It exits nonzero when nothing matches.
 
 **Safe to delete:** `offload status` and `offload status --hash` show each phone file (videos, or photos too with the same prompt or `--photos`) with its recording date and size, and:
 
@@ -118,7 +121,7 @@ AWS_SECRET_ACCESS_KEY=op://<vault>/offload-r2/secret_access_key
 RESTIC_PASSWORD=op://<vault>/offload-restic/password
 ```
 
-Each command that uses the repository (`init`, `backup`, `verify`, `status`) asks 1Password once. offload checks its arguments, then runs itself again as `op run --no-masking --env-file "$SECRETS_FILE" -- offload ...`, so all restic calls of that command share one approval. This matters for `backup`: an approval asked for after a long upload can time out. In that second run, offload unexports the values at once and passes them only to restic, so ffprobe, jq and the other tools never see them. The values are never written to disk or printed, and they never reach your shell. `--no-masking` keeps the terminal attached for progress and prompts. offload refuses a secrets file with a line that is not an `op://` reference. The 1Password CLI must be signed in, for example through the desktop app (Settings → Developer → Integrate with 1Password CLI).
+Each command that uses the repository (`init`, `backup`, `verify`, `find`, `status`) asks 1Password once. offload checks its arguments, then runs itself again as `op run --no-masking --env-file "$SECRETS_FILE" -- offload ...`, so all restic calls of that command share one approval. This matters for `backup`: an approval asked for after a long upload can time out. In that second run, offload unexports the values at once and passes them only to restic, so ffprobe, jq and the other tools never see them. The values are never written to disk or printed, and they never reach your shell. `--no-masking` keeps the terminal attached for progress and prompts. offload refuses a secrets file with a line that is not an `op://` reference. The 1Password CLI must be signed in, for example through the desktop app (Settings → Developer → Integrate with 1Password CLI).
 
 #### Cloudflare R2
 

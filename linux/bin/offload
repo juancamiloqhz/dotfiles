@@ -30,6 +30,7 @@ usage: offload mount | unmount
        offload init [--yes]
        offload backup
        offload verify [--subset <N%>]
+       offload find <name>
 
 import    copies the files you pick into <episode>/originals, or VLOG_ROOT/<year>
           with --vlog, as YYYYMMDD_HHMMSS_<phone name>, verifies each copy and
@@ -45,6 +46,9 @@ verify    reads the whole backup back (restic check --read-data) and restores
           one file. --subset reads only N% of the data, for routine runs, and
           does not mark the snapshot as verified. Run a full verify before a
           big cleanup on the phone.
+find      lists the files in the offload snapshots whose name contains <name>
+          (any case), with the newest snapshot that has each version, and
+          whether that path is on the laptop now.
 
 Commands that use the backup ask 1Password once, through op run --env-file
 SECRETS_FILE, and pass the secrets only to restic.
@@ -234,6 +238,28 @@ JQ_SUMMARY="$JQ_HS"'"Snapshot \(.snapshot_id // "none")
   files: \(.files_new) new, \(.files_changed) changed, \(.files_unmodified) unchanged
   added: \(.data_added | hs) (\(.data_added_packed | hs) after compression)
   total: \(.total_files_processed) files, \(.total_bytes_processed | hs) in \(.total_duration | floor)s"'
+
+# restic find --json results (one entry per snapshot) and the snapshot list in
+# $snaps: one TSV line per version of a file (same path, size and mtime), with
+# the newest snapshot that has it and how many snapshots do.
+JQ_FIND='($snaps[0] | map({key: .id, value: .}) | from_entries) as $s
+| [ .[] | .snapshot as $id | .matches[] | select(.type == "file")
+    | {path, size: (.size // 0), mtime, short: ($s[$id].short_id // $id[0:8]), time: ($s[$id].time // "")} ]
+| group_by([.path, .size, .mtime])
+| map(sort_by(.time) | {v: .[-1], n: length})
+| sort_by(.v.path, .v.time)
+| .[] | [.v.short, (.v.time[0:16] | sub("T"; " ")), .n, .v.size, .v.path] | @tsv'
+
+# A restic find pattern for file names that contain $1. Glob characters are
+# escaped, so the name is matched literally.
+name_pattern() {
+  local n=$1
+  n=${n//\\/\\\\}
+  n=${n//\*/\\*}
+  n=${n//\?/\\?}
+  n=${n//\[/\\[}
+  printf '*%s*' "$n"
+}
 
 # Load the files of a snapshot ("latest" offload snapshot, or an ID) into two
 # associative arrays, path -> size and path -> mtime. Sets SNAP_ID.
@@ -916,6 +942,33 @@ do_verify() {
   echo "Verified snapshot $snap at $now."
 }
 
+# --- find --------------------------------------------------------------------
+
+do_find() {
+  [ $# -eq 1 ] && [ -n "$1" ] && [[ $1 != -* ]] || usage
+  local name=$1
+  [[ $name != */* ]] || die "find takes a file name or part of one, not a path."
+  restic_ready
+  ensure_tmp
+  run_restic snapshots --json --tag offload > "$TMP/snaps.json" || die "Could not list the snapshots in $REPO."
+  run_restic find --json --ignore-case --tag offload "$(name_pattern "$name")" > "$TMP/find.json" \
+    || die "restic find failed."
+  jq -r --slurpfile snaps "$TMP/snaps.json" "$JQ_FIND" "$TMP/find.json" > "$TMP/find.tsv"
+  [ -s "$TMP/find.tsv" ] || die "No file whose name contains \"$name\" is in an offload snapshot."
+  local short time n size path here count=0
+  printf '%-8s  %-16s  %5s  %8s  %-12s  %s\n' "Snapshot" "Backed up" "Snaps" "Size" "Laptop" "Path"
+  while IFS=$'\t' read -r short time n size path; do
+    if [ ! -e "$path" ]; then here="missing"
+    elif [ "$(stat -c %s -- "$path")" != "$size" ]; then here="size differs"
+    else here="exists"
+    fi
+    printf '%-8s  %-16s  %5s  %8s  %-12s  %s\n' "$short" "$time" "$n" "$(human_size "$size")" "$here" "$path"
+    count=$((count + 1))
+  done < "$TMP/find.tsv"
+  echo
+  echo "$count file version(s). Snapshot is the newest snapshot that has that version; Snaps counts the snapshots that do."
+}
+
 # --- status ------------------------------------------------------------------
 
 # State of the backup for status: B_* is the latest offload snapshot and V_*
@@ -1139,5 +1192,6 @@ case "$1" in
   init) shift; do_init "$@" ;;
   backup) shift; do_backup "$@" ;;
   verify) shift; do_verify "$@" ;;
+  find) shift; do_find "$@" ;;
   *) usage ;;
 esac

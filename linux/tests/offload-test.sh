@@ -315,6 +315,27 @@ if [ "$HAVE_RESTIC" -eq 1 ]; then
   has "was saved"
   has "Run offload verify"
   ok "failed check after backup: snapshot saved, run offload verify"
+
+  # 12. find: any case, every version once, and whether the path is still here.
+  printf 'gone soon\n' > "$HOME/vlog/Notes-Deleted [1].txt"
+  expect_ok backup
+  rm -f "$HOME/vlog/Notes-Deleted [1].txt"
+  expect_ok find img_0005
+  row_has "[0-9a-f]{8}" "$E/20261120_184500_IMG_0005.MOV"
+  grep -F "$E/20261120_184500_IMG_0005.MOV" <<< "$OUT" | grep -qF "exists" || fail "IMG_0005 not shown as on the laptop"
+  [ "$(grep -cF "20261120_184500_IMG_0005.MOV" <<< "$OUT")" -eq 1 ] || fail "one version listed more than once"
+  expect_ok find 'DELETED [1]'
+  grep -F "Notes-Deleted [1].txt" <<< "$OUT" | grep -qF "missing" || fail "deleted file not shown as missing"
+  expect_fail find 'deleted [2]'
+  has "No file whose name contains"
+  expect_fail find no-such-clip
+  has "No file whose name contains \"no-such-clip\""
+  expect_fail find originals/IMG_0005
+  has "not a path"
+  run_op find img_0005
+  [ "$RC" -eq 0 ] || fail "op find exited $RC"
+  op_calls 1
+  ok "find: case-insensitive, literal names, laptop state, clear miss"
 fi
 
 if [ "$HAVE_RESTIC" -eq 0 ]; then
