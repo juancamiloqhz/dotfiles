@@ -46,7 +46,9 @@ status    shows which phone files are on the laptop, in the backup and verified.
           Only --hash, which also compares the contents, lists the files that
           are safe to delete.
 init      creates the restic repository that backup and verify use.
-verify    reads the whole backup back (restic check --read-data) and restores
+backup    backs up the BACKUP_ROOTS folders (default: EPISODES_ROOT and
+          VLOG_ROOT) with restic, then runs restic check.
+verify   reads the whole backup back (restic check --read-data) and restores
           one file. --subset reads only N% of the data, for routine runs, and
           does not mark the snapshot as verified. Run a full verify before a
           big cleanup on the phone.
@@ -114,7 +116,17 @@ load_config() {
   REPO=""
   SECRETS_FILE="$CONFIG_DIR/secrets.env"
   S3_REGION=auto
-  [ -f "$CONFIG_FILE" ] || return 0
+  # BACKUP_ROOTS may be given on several lines: each one adds a folder.
+  BACKUP_ROOTS=()
+  if [ -f "$CONFIG_FILE" ]; then read_config_file; fi
+  local key
+  for key in EPISODES_ROOT VLOG_ROOT SECRETS_FILE; do
+    [[ ${!key} == /* ]] || die "$CONFIG_FILE: $key must be an absolute path (or start with ~/)."
+  done
+  if [ ${#BACKUP_ROOTS[@]} -eq 0 ]; then BACKUP_ROOTS=("$EPISODES_ROOT" "$VLOG_ROOT"); fi
+}
+
+read_config_file() {
   check_private "$CONFIG_FILE"
   local line key value n=0
   local re='^[[:space:]]*([A-Z_][A-Z0-9_]*)[[:space:]]*=[[:space:]]*(.*[^[:space:]])?[[:space:]]*$'
@@ -138,12 +150,13 @@ load_config() {
       RESTIC_REPOSITORY) REPO=$value ;;
       SECRETS_FILE) SECRETS_FILE=$value ;;
       S3_REGION) S3_REGION=$value ;;
+      BACKUP_ROOTS)
+        [[ $value == /* ]] || die "$CONFIG_FILE line $n: BACKUP_ROOTS must be an absolute path (or start with ~/), one folder per line."
+        BACKUP_ROOTS+=("$value")
+        ;;
       *) die "$CONFIG_FILE line $n: unknown key $key" ;;
     esac
   done < "$CONFIG_FILE"
-  for key in EPISODES_ROOT VLOG_ROOT SECRETS_FILE; do
-    [[ ${!key} == /* ]] || die "$CONFIG_FILE: $key must be an absolute path (or start with ~/)."
-  done
 }
 
 # The secrets file holds 1Password references only, never the values.
@@ -457,6 +470,31 @@ laptop_roots() {
   for r in "$EPISODES_ROOT" "$VLOG_ROOT"; do
     if [ -d "$r" ]; then realpath -e -- "$r"; fi
   done
+}
+
+# The folders given, without duplicates and without those inside another one.
+outermost() {
+  local r q out=()
+  for r in "$@"; do
+    for q in "$@"; do
+      if [ "$q" != "$r" ] && [[ $r == "$q"/* ]]; then continue 2; fi
+    done
+    for q in "${out[@]}"; do
+      if [ "$q" = "$r" ]; then continue 2; fi
+    done
+    out+=("$r")
+  done
+  if [ ${#out[@]} -gt 0 ]; then printf '%s\n' "${out[@]}"; fi
+}
+
+# Where status and verify look for laptop copies and SHA256SUMS: BACKUP_ROOTS,
+# EPISODES_ROOT and VLOG_ROOT, those that exist, with symlinks resolved.
+index_roots() {
+  local r all=()
+  for r in "${BACKUP_ROOTS[@]}" "$EPISODES_ROOT" "$VLOG_ROOT"; do
+    if [ -d "$r" ]; then all+=("$(realpath -e -- "$r")"); fi
+  done
+  outermost "${all[@]}"
 }
 
 # Every file under the given folders (hidden files and folders skipped), by
@@ -901,11 +939,22 @@ do_init() {
 do_backup() {
   [ $# -eq 0 ] || usage
   restic_ready
-  local roots=() r
-  for r in "$EPISODES_ROOT" "$VLOG_ROOT"; do
-    if [ -d "$r" ]; then roots+=("$(realpath -e -- "$r")"); else echo "Skipping $r: not found."; fi
+  local found=() roots=() r q covered
+  for r in "${BACKUP_ROOTS[@]}"; do
+    if [ -d "$r" ]; then found+=("$(realpath -e -- "$r")"); else echo "Skipping $r: not found."; fi
   done
-  [ ${#roots[@]} -gt 0 ] || die "Nothing to back up: neither $EPISODES_ROOT nor $VLOG_ROOT exists."
+  [ ${#found[@]} -gt 0 ] || die "Nothing to back up: none of these folders exists: ${BACKUP_ROOTS[*]}"
+  # A folder inside another one is backed up with it.
+  mapfile -t roots < <(outermost "${found[@]}")
+  for r in "$EPISODES_ROOT" "$VLOG_ROOT"; do
+    [ -d "$r" ] || continue
+    r=$(realpath -e -- "$r")
+    covered=0
+    for q in "${roots[@]}"; do
+      if [ "$r" = "$q" ] || [[ $r == "$q"/* ]]; then covered=1; fi
+    done
+    [ "$covered" -eq 1 ] || warn "$r is not in BACKUP_ROOTS, so it is not backed up."
+  done
   echo "Backing up ${roots[*]}"
   ensure_tmp
   local tty=false rc=0 summary snap
@@ -968,7 +1017,7 @@ do_verify() {
 
   # Restore test: one random file that has a SHA256SUMS entry on the laptop.
   local roots=() p restorable=() pick got
-  mapfile -t roots < <(laptop_roots)
+  mapfile -t roots < <(index_roots)
   index_laptop "${roots[@]}"
   for p in "${!S_SIZE[@]}"; do
     if [ -n "${MAN[$p]:-}" ] && [ -z "${MAN_BAD[$p]:-}" ]; then restorable+=("$p"); fi
@@ -1237,7 +1286,7 @@ do_status() {
     return 0
   fi
   local roots=()
-  mapfile -t roots < <(laptop_roots)
+  mapfile -t roots < <(index_roots)
   index_laptop "${roots[@]}"
   load_backup_state
 

@@ -68,7 +68,7 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 | `offload import ... --from <dir>` | Imports from a folder on the laptop instead of the phone, for example originals downloaded from iCloud.com |
 | `offload manifest <folder>...` | Adds `SHA256SUMS` entries for files that have none                                               |
 | `offload init`                 | Creates the restic repository (asks first, refuses if one exists)                                |
-| `offload backup`               | Backs up `EPISODES_ROOT` and `VLOG_ROOT`, then runs a quick `restic check`                       |
+| `offload backup`               | Backs up the `BACKUP_ROOTS` folders (default: `EPISODES_ROOT` and `VLOG_ROOT`), then runs a quick `restic check` |
 | `offload verify [--subset <N%>]` | Reads the whole backup back (or N% of it) and test-restores one file                         |
 | `offload find <name>`          | Lists the backed-up files whose name contains `<name>` (any case) and whether they are still on the laptop |
 | `offload restore <name>`       | Restores one file from the latest backup (or `--snapshot <ID>`) to `~/Restore/<today>/` (or `--to <dir>`) |
@@ -82,9 +82,9 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 
 **Manifests:** after each verified copy, `import` appends `<sha256>  <file name>` to `SHA256SUMS` in the destination folder, so `cd <folder> && sha256sum -c SHA256SUMS` checks every file there. For footage imported before manifests existed, run `offload manifest <folder>` (an episode name means its `originals/` folder). It hashes every file in the folder (not subfolders), adds entries for files that have none, never rewrites an existing entry, and reports loudly, with a nonzero exit, when a file no longer matches its entry.
 
-**Backup:** `offload backup` runs `restic backup` of `EPISODES_ROOT` and `VLOG_ROOT` with the tag `offload`, skipping `.*.partial` files, then `restic check`. It prints the snapshot ID and a summary. If the check fails, the snapshot is still saved: offload says so and tells you to run `offload verify`. offload never forgets, prunes or deletes snapshots.
+**Backup:** `offload backup` runs `restic backup` of the `BACKUP_ROOTS` folders with the tag `offload`, skipping `.*.partial` files, then `restic check`. Without `BACKUP_ROOTS` it backs up `EPISODES_ROOT` and `VLOG_ROOT`; set it to back up the whole media workspace, for example `~/Videos/Prisma-Media` with its `library/` next to `episodes/`. A folder that doesn't exist is skipped with a notice, a folder inside another one is backed up with it, and offload warns when `EPISODES_ROOT` or `VLOG_ROOT` exists but is not inside any of them. It prints the snapshot ID and a summary. If the check fails, the snapshot is still saved: offload says so and tells you to run `offload verify`. offload never forgets, prunes or deletes snapshots.
 
-**Verify:** `offload verify` runs `restic check --read-data`, which downloads and checks the whole repository (R2 charges no egress fee, but it takes as long as the download). Then it picks a random file from the latest snapshot that has a `SHA256SUMS` entry, restores it with `restic dump` and compares its SHA-256 with the manifest. On success it writes the time and snapshot ID to `~/.local/state/offload/verified`, the record `status` uses for the Verified column.
+**Verify:** `offload verify` runs `restic check --read-data`, which downloads and checks the whole repository (R2 charges no egress fee, but it takes as long as the download). Then it picks a random file from the latest snapshot that has a `SHA256SUMS` entry (in any folder under `BACKUP_ROOTS`, `EPISODES_ROOT` or `VLOG_ROOT`), restores it with `restic dump` and compares its SHA-256 with the manifest. On success it writes the time and snapshot ID to `~/.local/state/offload/verified`, the record `status` uses for the Verified column.
 
 `offload verify --subset 5%` is for routine runs: it runs `restic check --read-data-subset 5%`, which reads a random 5% of the data, then does the same restore test. It reports the result but never changes the verified record, so it cannot make a file look safe to delete. **Run a full `offload verify` before any big deletion from the phone.**
 
@@ -94,7 +94,7 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 
 **Safe to delete:** `offload status` and `offload status --hash` show each phone file (videos, or photos too with the same prompt or `--photos`) with its recording date and size, and:
 
-- **Laptop:** a copy is under `EPISODES_ROOT` or `VLOG_ROOT`, has a `SHA256SUMS` entry and the phone file's size.
+- **Laptop:** a copy is under `EPISODES_ROOT`, `VLOG_ROOT` or a `BACKUP_ROOTS` folder, has a `SHA256SUMS` entry and the phone file's size.
 - **Backup:** the copy is in the latest offload snapshot with the same size and modification time.
 - **Verified:** the copy is in the snapshot of the last successful `offload verify`.
 - **Hash** (only with `--hash`): the phone file, read over USB, and the laptop copy both match the manifest. This is slow, but it proves the phone copy matches, which matters for older clips copied by other means.
@@ -109,6 +109,13 @@ Only `offload status --hash` lists files as safe to delete: a file is safe when 
 
 `~/.config/offload/config` holds `KEY=VALUE` lines (see [`linux/offload/config.example`](linux/offload/config.example)). offload parses it and never runs it: only `~` and `$HOME` are expanded, and an unknown key is an error. Create it with `chmod 600`; it is not in this repo.
 
+Each key takes one value, except `BACKUP_ROOTS`: repeat it, one folder per line, for example to back up the whole media workspace:
+
+```bash
+BACKUP_ROOTS=~/Videos/Prisma-Media
+BACKUP_ROOTS=~/Videos/Personal-Vlog
+```
+
 | Key                 | Default                             | Meaning                                                                     |
 | ------------------- | ----------------------------------- | --------------------------------------------------------------------------- |
 | `EPISODES_ROOT`     | `~/Videos/Prisma-Media/episodes`    | Episode folders                                                             |
@@ -116,6 +123,7 @@ Only `offload status --hash` lists files as safe to delete: a file is safe when 
 | `RESTIC_REPOSITORY` | none                                | restic repository. For R2: `s3:https://<ACCOUNT_ID>.r2.cloudflarestorage.com/<BUCKET>` |
 | `SECRETS_FILE`      | `~/.config/offload/secrets.env`     | 1Password references for restic                                             |
 | `S3_REGION`         | `auto`                              | Passed to restic as `-o s3.region=...` for `s3:` repositories               |
+| `BACKUP_ROOTS`      | `EPISODES_ROOT` and `VLOG_ROOT`     | A folder for `offload backup`. One folder per line: repeat the key for each one |
 
 #### Secrets and 1Password
 

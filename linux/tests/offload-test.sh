@@ -23,10 +23,11 @@ if command -v restic >/dev/null; then HAVE_RESTIC=1; fi
 export HOME="$T/home" TZ=UTC
 unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME RESTIC_REPOSITORY RESTIC_PASSWORD_FILE RESTIC_PASSWORD_COMMAND
 export OFFLOAD_PHONE_DIR="$T/phone" OFFLOAD_SECRETS=env RESTIC_PASSWORD=offload-test-only
-mkdir -p "$HOME/.config/offload" "$T/episodes/E001-test" "$T/episodes/E000-old/originals"
+EP="$T/media/episodes"
+mkdir -p "$HOME/.config/offload" "$EP/E001-test" "$EP/E000-old/originals"
 cat > "$HOME/.config/offload/config" <<EOF
 # offload test config
-EPISODES_ROOT=$T/episodes
+EPISODES_ROOT=$EP
 VLOG_ROOT="~/vlog"
 RESTIC_REPOSITORY=$T/restic-repo
 EOF
@@ -68,7 +69,7 @@ exiftool -q -overwrite_original '-DateTimeOriginal=2026:11:15 08:15:30' "$D/100A
 mkmov "$D/101APPLE/IMG_0005.MOV" 2026-11-20T18:45:00-0500 red
 mkmov "$D/101APPLE/IMG_0006.MOV" 2026-10-01T12:00:00-0500 white
 # An older clip copied by other means: plain name, no manifest.
-OLD="$T/episodes/E000-old/originals"
+OLD="$EP/E000-old/originals"
 cp "$D/101APPLE/IMG_0006.MOV" "$OLD/IMG_0006.MOV"
 
 # 1. The list hides photos and Live Photo motion, and marks copies.
@@ -81,7 +82,7 @@ grep -E '^100APPLE/IMG_0001.MOV ' <<< "$OUT" | grep -qv "imported" || fail "IMG_
 ok "list hides photos and Live Photo motion, marks copies"
 
 # 2. Import into an episode, named by recording date, with a manifest.
-E="$T/episodes/E001-test/originals"
+E="$EP/E001-test/originals"
 expect_ok import E001-test --files IMG_0001.MOV,101APPLE/IMG_0005.MOV
 cmp "$D/100APPLE/IMG_0001.MOV" "$E/20261113_095917_IMG_0001.MOV"
 cmp "$D/101APPLE/IMG_0005.MOV" "$E/20261120_184500_IMG_0005.MOV"
@@ -114,7 +115,7 @@ check_sums "$V"
 expect_ok import --vlog --list
 row_has 100APPLE/IMG_0002.MOV "✓ imported"
 row_has 100APPLE/IMG_0001.MOV "✓ imported"
-[ -z "$(find "$T/episodes" "$HOME/vlog" -name '.*.partial')" ] || fail ".partial left behind"
+[ -z "$(find "$EP" "$HOME/vlog" -name '.*.partial')" ] || fail ".partial left behind"
 ok "vlog import into the year folder; marks find both roots"
 
 # 4. manifest adds missing entries, never rewrites, and reports mismatches.
@@ -439,7 +440,7 @@ expect_fail import E001-test --from "$E" --list
 has "Import from a folder outside"
 expect_fail import E001-test --from "$T" --list
 has "Import from a folder outside"
-[ -z "$(find "$T/episodes" "$HOME/vlog" -name '.*.partial')" ] || fail ".partial left behind"
+[ -z "$(find "$EP" "$HOME/vlog" -name '.*.partial')" ] || fail ".partial left behind"
 ok "import --from: embedded recording time, fallback warning, skip, vlog, source untouched"
 
 # 15. Without a config, episodes are in ~/Videos/Prisma-Media/episodes.
@@ -453,6 +454,54 @@ run_default import E901-missing --list
 has "Episodes in $HOME/Videos/Prisma-Media/episodes:"
 has "E900-default"
 ok "default EPISODES_ROOT is ~/Videos/Prisma-Media/episodes"
+
+CONF="$HOME/.config/offload/config"
+# Is path $1 in the latest snapshot? (No pipe into grep -q: pipefail and SIGPIPE.)
+in_snapshot() { restic -r "$T/restic-repo" ls latest > "$T/ls.txt" && grep -qxF -- "$1" "$T/ls.txt"; }
+if [ "$HAVE_RESTIC" -eq 1 ]; then
+  # 16. BACKUP_ROOTS: back up the whole media folder, library included.
+  LIB="$T/media/library/music"
+  mkdir -p "$LIB"
+  printf 'a song\n' > "$LIB/Song One.wav"
+  expect_ok manifest "$LIB"
+  expect_ok backup
+  in_snapshot "$E/20261113_095917_IMG_0001.MOV" || fail "default backup lacks EPISODES_ROOT"
+  in_snapshot "$HOME/vlog/2025/20251231_233000_IMG_0002.MOV" || fail "default backup lacks VLOG_ROOT"
+  ! in_snapshot "$LIB/Song One.wav" || fail "library backed up without BACKUP_ROOTS"
+  expect_ok status
+  before=$(grep -F "Backed up and verified:" <<< "$OUT")
+  cp "$CONF" "$T/config.before"
+  printf 'BACKUP_ROOTS=%s\nBACKUP_ROOTS="~/vlog"\nBACKUP_ROOTS=%s\nBACKUP_ROOTS=%s\n' \
+    "$T/media" "$EP" "$T/no-such-folder" >> "$CONF"
+  expect_ok backup
+  has "Skipping $T/no-such-folder: not found."
+  has "Backing up $T/media $HOME/vlog"
+  lacks "Warning:"
+  in_snapshot "$LIB/Song One.wav" || fail "library not backed up"
+  in_snapshot "$E/20261113_095917_IMG_0001.MOV" || fail "EPISODES_ROOT not backed up"
+  in_snapshot "$HOME/vlog/2025/20251231_233000_IMG_0002.MOV" || fail "VLOG_ROOT not backed up"
+  # status, verify, find and restore with a file outside EPISODES_ROOT and VLOG_ROOT.
+  expect_ok status
+  has "Laptop: $T/media $HOME/vlog"
+  has "$before"
+  expect_ok verify --subset 50%
+  has "Restored copy matches SHA256SUMS"
+  expect_ok find "song one"
+  grep -F "$LIB/Song One.wav" <<< "$OUT" | grep -qF "exists" || fail "library file not found"
+  expect_ok restore "song one" --to "$T/restored5"
+  has "Matches the SHA256SUMS entry in $LIB"
+  cmp "$LIB/Song One.wav" "$T/restored5/$(date +%F)/Song One.wav"
+  # A root left out is reported; a relative root is refused.
+  cp "$T/config.before" "$CONF"
+  printf 'BACKUP_ROOTS=%s\n' "$T/media" >> "$CONF"
+  expect_ok backup
+  has "Warning: $HOME/vlog is not in BACKUP_ROOTS, so it is not backed up."
+  printf 'BACKUP_ROOTS=media\n' >> "$CONF"
+  expect_fail backup
+  has "BACKUP_ROOTS must be an absolute path"
+  cp "$T/config.before" "$CONF"
+  ok "BACKUP_ROOTS: several folders, nested and missing ones skipped; status, verify, find and restore outside the roots"
+fi
 
 if [ "$HAVE_RESTIC" -eq 0 ]; then
   echo "SKIPPED: restic is not installed (sudo pacman -S restic). init, backup, verify, verify --subset and the backed-up and safe-to-delete counts did not run."

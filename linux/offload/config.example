@@ -1,12 +1,19 @@
 # offload config. Copy to ~/.config/offload/config and run: chmod 600 ~/.config/offload/config
 # KEY=VALUE lines. offload reads this file without running it: only ~ and $HOME
-# are expanded. Unknown keys are an error.
+# are expanded. Unknown keys are an error. Each key takes one value, except
+# BACKUP_ROOTS, which may be repeated.
 
 # Episode folders: `offload import <episode>` copies into <episode>/originals/.
 EPISODES_ROOT=~/Videos/Prisma-Media/episodes
 
 # Personal vlog: `offload import --vlog` copies into VLOG_ROOT/<year>/.
 VLOG_ROOT=~/Videos/Personal-Vlog
+
+# Folders that `offload backup` backs up, one per line: repeat the key for each
+# folder. Missing folders are skipped with a notice. Without any BACKUP_ROOTS
+# line, offload backs up EPISODES_ROOT and VLOG_ROOT.
+BACKUP_ROOTS=~/Videos/Prisma-Media
+BACKUP_ROOTS=~/Videos/Personal-Vlog
 
 # restic repository. For Cloudflare R2, replace <ACCOUNT_ID> with the account ID
 # from the R2 dashboard. The bucket must already exist.
