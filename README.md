@@ -111,7 +111,7 @@ Only `offload status --hash` lists files as safe to delete: a file is safe when 
 
 | Key                 | Default                             | Meaning                                                                     |
 | ------------------- | ----------------------------------- | --------------------------------------------------------------------------- |
-| `EPISODES_ROOT`     | `~/Documents/Prisma-Media/episodes` | Episode folders                                                             |
+| `EPISODES_ROOT`     | `~/Videos/Prisma-Media/episodes`    | Episode folders                                                             |
 | `VLOG_ROOT`         | `~/Videos/Personal-Vlog`            | Vlog footage, one folder per year                                           |
 | `RESTIC_REPOSITORY` | none                                | restic repository. For R2: `s3:https://<ACCOUNT_ID>.r2.cloudflarestorage.com/<BUCKET>` |
 | `SECRETS_FILE`      | `~/.config/offload/secrets.env`     | 1Password references for restic                                             |

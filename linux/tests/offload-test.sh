@@ -442,6 +442,18 @@ has "Import from a folder outside"
 [ -z "$(find "$T/episodes" "$HOME/vlog" -name '.*.partial')" ] || fail ".partial left behind"
 ok "import --from: embedded recording time, fallback warning, skip, vlog, source untouched"
 
+# 15. Without a config, episodes are in ~/Videos/Prisma-Media/episodes.
+mkdir -p "$HOME/Videos/Prisma-Media/episodes/E900-default"
+run_default() { XDG_CONFIG_HOME="$T/no-config" run "$@"; }
+run_default import E900-default --list
+[ "$RC" -eq 0 ] || fail "import into the default EPISODES_ROOT exited $RC"
+has "100APPLE/IMG_0001.MOV"
+run_default import E901-missing --list
+[ "$RC" -ne 0 ] || fail "import into a missing episode exited 0"
+has "Episodes in $HOME/Videos/Prisma-Media/episodes:"
+has "E900-default"
+ok "default EPISODES_ROOT is ~/Videos/Prisma-Media/episodes"
+
 if [ "$HAVE_RESTIC" -eq 0 ]; then
   echo "SKIPPED: restic is not installed (sudo pacman -S restic). init, backup, verify, verify --subset and the backed-up and safe-to-delete counts did not run."
   exit 77

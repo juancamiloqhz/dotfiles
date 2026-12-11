@@ -3,7 +3,7 @@
 # are expanded. Unknown keys are an error.
 
 # Episode folders: `offload import <episode>` copies into <episode>/originals/.
-EPISODES_ROOT=~/Documents/Prisma-Media/episodes
+EPISODES_ROOT=~/Videos/Prisma-Media/episodes
 
 # Personal vlog: `offload import --vlog` copies into VLOG_ROOT/<year>/.
 VLOG_ROOT=~/Videos/Personal-Vlog

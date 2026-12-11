@@ -109,7 +109,7 @@ check_private() {
 
 # KEY=VALUE lines. Values are never executed: only ~ and $HOME are expanded.
 load_config() {
-  EPISODES_ROOT="$HOME/Documents/Prisma-Media/episodes"
+  EPISODES_ROOT="$HOME/Videos/Prisma-Media/episodes"
   VLOG_ROOT="$HOME/Videos/Personal-Vlog"
   REPO=""
   SECRETS_FILE="$CONFIG_DIR/secrets.env"
