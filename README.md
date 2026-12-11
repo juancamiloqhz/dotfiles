@@ -82,7 +82,7 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 
 **Manifests:** after each verified copy, `import` appends `<sha256>  <file name>` to `SHA256SUMS` in the destination folder, so `cd <folder> && sha256sum -c SHA256SUMS` checks every file there. For footage imported before manifests existed, run `offload manifest <folder>` (an episode name means its `originals/` folder). It hashes every file in the folder (not subfolders), adds entries for files that have none, never rewrites an existing entry, and reports loudly, with a nonzero exit, when a file no longer matches its entry.
 
-**Backup:** `offload backup` runs `restic backup` of the `BACKUP_ROOTS` folders with the tag `offload`, skipping `.*.partial` files, then `restic check`. Without `BACKUP_ROOTS` it backs up `EPISODES_ROOT` and `VLOG_ROOT`; set it to back up the whole media workspace, for example `~/Videos/Prisma-Media` with its `library/` next to `episodes/`. A folder that doesn't exist is skipped with a notice, a folder inside another one is backed up with it, and offload warns when `EPISODES_ROOT` or `VLOG_ROOT` exists but is not inside any of them. It prints the snapshot ID and a summary. If the check fails, the snapshot is still saved: offload says so and tells you to run `offload verify`. offload never forgets, prunes or deletes snapshots.
+**Backup:** `offload backup` runs `restic backup` of the `BACKUP_ROOTS` folders with the tag `offload`, skipping `.*.partial` files and the contents of every folder named in `BACKUP_EXCLUDES` (default: `derived`, the folders of reproducible copies such as proxies and renders, at any depth), then `restic check`. Such a folder is kept in the snapshot, empty; a file with that name is backed up. Without `BACKUP_ROOTS` it backs up `EPISODES_ROOT` and `VLOG_ROOT`; set it to back up the whole media workspace, for example `~/Videos/Prisma-Media` with its `library/` next to `episodes/`. A folder that doesn't exist is skipped with a notice, a folder inside another one is backed up with it, and offload warns when `EPISODES_ROOT` or `VLOG_ROOT` exists but is not inside any of them. It prints the snapshot ID and a summary. If the check fails, the snapshot is still saved: offload says so and tells you to run `offload verify`. offload never forgets, prunes or deletes snapshots.
 
 **Verify:** `offload verify` runs `restic check --read-data`, which downloads and checks the whole repository (R2 charges no egress fee, but it takes as long as the download). Then it picks a random file from the latest snapshot that has a `SHA256SUMS` entry (in any folder under `BACKUP_ROOTS`, `EPISODES_ROOT` or `VLOG_ROOT`), restores it with `restic dump` and compares its SHA-256 with the manifest. On success it writes the time and snapshot ID to `~/.local/state/offload/verified`, the record `status` uses for the Verified column.
 
@@ -109,12 +109,16 @@ Only `offload status --hash` lists files as safe to delete: a file is safe when 
 
 `~/.config/offload/config` holds `KEY=VALUE` lines (see [`linux/offload/config.example`](linux/offload/config.example)). offload parses it and never runs it: only `~` and `$HOME` are expanded, and an unknown key is an error. Create it with `chmod 600`; it is not in this repo.
 
-Each key takes one value, except `BACKUP_ROOTS`: repeat it, one folder per line, for example to back up the whole media workspace:
+Each key takes one value, except `BACKUP_ROOTS` and `BACKUP_EXCLUDES`: repeat them, one value per line, for example to back up the whole media workspace without its `derived/` and `cache/` folders:
 
 ```bash
 BACKUP_ROOTS=~/Videos/Prisma-Media
 BACKUP_ROOTS=~/Videos/Personal-Vlog
+BACKUP_EXCLUDES=derived
+BACKUP_EXCLUDES=cache
 ```
+
+An empty `BACKUP_EXCLUDES=` line skips no folder.
 
 | Key                 | Default                             | Meaning                                                                     |
 | ------------------- | ----------------------------------- | --------------------------------------------------------------------------- |
@@ -124,6 +128,7 @@ BACKUP_ROOTS=~/Videos/Personal-Vlog
 | `SECRETS_FILE`      | `~/.config/offload/secrets.env`     | 1Password references for restic                                             |
 | `S3_REGION`         | `auto`                              | Passed to restic as `-o s3.region=...` for `s3:` repositories               |
 | `BACKUP_ROOTS`      | `EPISODES_ROOT` and `VLOG_ROOT`     | A folder for `offload backup`. One folder per line: repeat the key for each one |
+| `BACKUP_EXCLUDES`   | `derived`                           | A folder name (not a path) whose contents `backup` skips anywhere under `BACKUP_ROOTS`. One per line |
 
 #### Secrets and 1Password
 

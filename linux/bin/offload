@@ -47,7 +47,8 @@ status    shows which phone files are on the laptop, in the backup and verified.
           are safe to delete.
 init      creates the restic repository that backup and verify use.
 backup    backs up the BACKUP_ROOTS folders (default: EPISODES_ROOT and
-          VLOG_ROOT) with restic, then runs restic check.
+          VLOG_ROOT) with restic, then runs restic check. The contents of
+          folders named in BACKUP_EXCLUDES (default: derived) are skipped.
 verify   reads the whole backup back (restic check --read-data) and restores
           one file. --subset reads only N% of the data, for routine runs, and
           does not mark the snapshot as verified. Run a full verify before a
@@ -116,14 +117,19 @@ load_config() {
   REPO=""
   SECRETS_FILE="$CONFIG_DIR/secrets.env"
   S3_REGION=auto
-  # BACKUP_ROOTS may be given on several lines: each one adds a folder.
+  # BACKUP_ROOTS and BACKUP_EXCLUDES may be given on several lines: each line
+  # adds a folder, or a folder name to skip. An empty BACKUP_EXCLUDES skips none.
   BACKUP_ROOTS=()
+  BACKUP_EXCLUDES=()
+  EXCLUDES_SET=0
   if [ -f "$CONFIG_FILE" ]; then read_config_file; fi
   local key
   for key in EPISODES_ROOT VLOG_ROOT SECRETS_FILE; do
     [[ ${!key} == /* ]] || die "$CONFIG_FILE: $key must be an absolute path (or start with ~/)."
   done
   if [ ${#BACKUP_ROOTS[@]} -eq 0 ]; then BACKUP_ROOTS=("$EPISODES_ROOT" "$VLOG_ROOT"); fi
+  # derived/ folders hold copies made from the originals (proxies, renders).
+  if [ "$EXCLUDES_SET" -eq 0 ]; then BACKUP_EXCLUDES=(derived); fi
 }
 
 read_config_file() {
@@ -153,6 +159,13 @@ read_config_file() {
       BACKUP_ROOTS)
         [[ $value == /* ]] || die "$CONFIG_FILE line $n: BACKUP_ROOTS must be an absolute path (or start with ~/), one folder per line."
         BACKUP_ROOTS+=("$value")
+        ;;
+      BACKUP_EXCLUDES)
+        EXCLUDES_SET=1
+        [ -n "$value" ] || continue
+        [[ $value != */* && $value != . && $value != .. ]] \
+          || die "$CONFIG_FILE line $n: BACKUP_EXCLUDES takes a folder name, not a path, one per line."
+        BACKUP_EXCLUDES+=("$value")
         ;;
       *) die "$CONFIG_FILE line $n: unknown key $key" ;;
     esac
@@ -956,11 +969,18 @@ do_backup() {
     [ "$covered" -eq 1 ] || warn "$r is not in BACKUP_ROOTS, so it is not backed up."
   done
   echo "Backing up ${roots[*]}"
+  # A folder named in BACKUP_EXCLUDES, anywhere under a root, is backed up
+  # empty: the pattern matches what is inside it, never a file of that name.
+  local excludes=(--exclude '.*.partial') name
+  for name in "${BACKUP_EXCLUDES[@]}"; do
+    for r in "${roots[@]}"; do excludes+=(--exclude "$(glob_escape "$r")/**/$(glob_escape "$name")/*"); done
+  done
+  if [ ${#BACKUP_EXCLUDES[@]} -gt 0 ]; then echo "Skipping the contents of folders named: ${BACKUP_EXCLUDES[*]}"; fi
   ensure_tmp
   local tty=false rc=0 summary snap
   if [ -t 2 ]; then tty=true; fi
   export RESTIC_PROGRESS_FPS="${RESTIC_PROGRESS_FPS:-1}"
-  run_restic backup --json --tag offload --exclude '.*.partial' "${roots[@]}" \
+  run_restic backup --json --tag offload "${excludes[@]}" "${roots[@]}" \
     | jq --unbuffered -rj --argjson tty "$tty" "$JQ_BACKUP" > "$TMP/backup.json" || rc=$?
   if [ "$tty" = true ]; then printf '\n' >&2; fi
   summary=$(tail -n1 "$TMP/backup.json")

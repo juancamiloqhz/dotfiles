@@ -501,6 +501,46 @@ if [ "$HAVE_RESTIC" -eq 1 ]; then
   has "BACKUP_ROOTS must be an absolute path"
   cp "$T/config.before" "$CONF"
   ok "BACKUP_ROOTS: several folders, nested and missing ones skipped; status, verify, find and restore outside the roots"
+
+  # 17. BACKUP_EXCLUDES: derived/ folders are skipped by default, anywhere.
+  mkdir -p "$EP/E001-test/derived/proxies" "$T/media/library/derived" "$T/media/library/notes" "$T/media/cache"
+  printf 'proxy\n' > "$EP/E001-test/derived/proxies/IMG_0001_proxy.mp4"
+  printf 'render\n' > "$T/media/library/derived/render.mov"
+  printf 'a file named derived\n' > "$T/media/library/notes/derived"
+  printf 'thumb\n' > "$T/media/cache/thumb.jpg"
+  printf 'half\n' > "$T/media/library/music/.Song Two.wav.partial"
+  printf 'BACKUP_ROOTS=%s\nBACKUP_ROOTS="~/vlog"\n' "$T/media" >> "$CONF"
+  cp "$CONF" "$T/config.roots"
+  expect_ok backup
+  has "Skipping the contents of folders named: derived"
+  ! in_snapshot "$EP/E001-test/derived/proxies/IMG_0001_proxy.mp4" || fail "episode derived/ file backed up"
+  ! in_snapshot "$T/media/library/derived/render.mov" || fail "library derived/ file backed up"
+  ! in_snapshot "$T/media/library/music/.Song Two.wav.partial" || fail ".partial file backed up"
+  in_snapshot "$E/20261113_095917_IMG_0001.MOV" || fail "originals/ not backed up"
+  in_snapshot "$LIB/Song One.wav" || fail "library file not backed up"
+  in_snapshot "$T/media/library/notes/derived" || fail "a file named derived was skipped"
+  in_snapshot "$T/media/cache/thumb.jpg" || fail "cache/ skipped without BACKUP_EXCLUDES"
+  expect_ok verify --subset 50%
+  has "Restored copy matches SHA256SUMS"
+  # An empty BACKUP_EXCLUDES skips nothing; several lines skip several names.
+  printf 'BACKUP_EXCLUDES=\n' >> "$CONF"
+  expect_ok backup
+  lacks "Skipping the contents"
+  in_snapshot "$EP/E001-test/derived/proxies/IMG_0001_proxy.mp4" || fail "derived/ skipped with an empty BACKUP_EXCLUDES"
+  ! in_snapshot "$T/media/library/music/.Song Two.wav.partial" || fail ".partial file backed up"
+  cp "$T/config.roots" "$CONF"
+  printf 'BACKUP_EXCLUDES=derived\nBACKUP_EXCLUDES=cache\n' >> "$CONF"
+  expect_ok backup
+  has "Skipping the contents of folders named: derived cache"
+  ! in_snapshot "$T/media/cache/thumb.jpg" || fail "cache/ backed up"
+  ! in_snapshot "$T/media/library/derived/render.mov" || fail "derived/ backed up"
+  in_snapshot "$LIB/Song One.wav" || fail "library file not backed up"
+  printf 'BACKUP_EXCLUDES=library/derived\n' >> "$CONF"
+  expect_fail backup
+  has "BACKUP_EXCLUDES takes a folder name"
+  cp "$T/config.roots" "$CONF"
+  rm -f "$T/media/library/music/.Song Two.wav.partial"
+  ok "BACKUP_EXCLUDES: derived/ skipped anywhere by default, files named derived kept, .partial still skipped"
 fi
 
 if [ "$HAVE_RESTIC" -eq 0 ]; then
