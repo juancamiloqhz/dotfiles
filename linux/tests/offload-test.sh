@@ -541,6 +541,30 @@ if [ "$HAVE_RESTIC" -eq 1 ]; then
   cp "$T/config.roots" "$CONF"
   rm -f "$T/media/library/music/.Song Two.wav.partial"
   ok "BACKUP_EXCLUDES: derived/ skipped anywhere by default, files named derived kept, .partial still skipped"
+
+  # 18. The restore test picks among every file with a manifest entry, and
+  # different runs pick different files. OFFLOAD_RANDOM_SEED makes it repeatable.
+  expect_ok backup
+  entries=$(find "$T/media" "$HOME/vlog" -name SHA256SUMS -exec cat {} + | wc -l)
+  [ "$entries" -ge 10 ] || fail "expected at least 10 manifest entries, got $entries"
+  restore_pick() { OFFLOAD_RANDOM_SEED=$1 run verify --subset 1%; [ "$RC" -eq 0 ] || fail "verify with seed $1 exited $RC"; \
+    has "picked at random from $entries files with a SHA256SUMS entry"; \
+    has "Restored copy matches SHA256SUMS"; PICK=$(grep -F "Restore test:" <<< "$OUT"); }
+  restore_pick 1
+  first_pick=$PICK
+  restore_pick 1
+  [ "$PICK" = "$first_pick" ] || fail "the same seed picked different files: $first_pick / $PICK"
+  declare -A picks=(["$first_pick"]=1)
+  for seed in 2 3 4 5 6 7 8; do
+    restore_pick "$seed"
+    picks[$PICK]=1
+    [ ${#picks[@]} -lt 3 ] || break
+  done
+  [ ${#picks[@]} -ge 3 ] || fail "the restore test picked only: ${!picks[*]}"
+  OFFLOAD_RANDOM_SEED=abc run verify --subset 1%
+  [ "$RC" -ne 0 ] || fail "a seed that is not a number was accepted"
+  has "OFFLOAD_RANDOM_SEED must be a number"
+  ok "verify restore test: picks among all $entries manifest entries, different seeds pick different files"
 fi
 
 if [ "$HAVE_RESTIC" -eq 0 ]; then

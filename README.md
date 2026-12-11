@@ -84,7 +84,7 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 
 **Backup:** `offload backup` runs `restic backup` of the `BACKUP_ROOTS` folders with the tag `offload`, skipping `.*.partial` files and the contents of every folder named in `BACKUP_EXCLUDES` (default: `derived`, the folders of reproducible copies such as proxies and renders, at any depth), then `restic check`. Such a folder is kept in the snapshot, empty; a file with that name is backed up. Without `BACKUP_ROOTS` it backs up `EPISODES_ROOT` and `VLOG_ROOT`; set it to back up the whole media workspace, for example `~/Videos/Prisma-Media` with its `library/` next to `episodes/`. A folder that doesn't exist is skipped with a notice, a folder inside another one is backed up with it, and offload warns when `EPISODES_ROOT` or `VLOG_ROOT` exists but is not inside any of them. It prints the snapshot ID and a summary. If the check fails, the snapshot is still saved: offload says so and tells you to run `offload verify`. offload never forgets, prunes or deletes snapshots.
 
-**Verify:** `offload verify` runs `restic check --read-data`, which downloads and checks the whole repository (R2 charges no egress fee, but it takes as long as the download). Then it picks a random file from the latest snapshot that has a `SHA256SUMS` entry (in any folder under `BACKUP_ROOTS`, `EPISODES_ROOT` or `VLOG_ROOT`), restores it with `restic dump` and compares its SHA-256 with the manifest. On success it writes the time and snapshot ID to `~/.local/state/offload/verified`, the record `status` uses for the Verified column.
+**Verify:** `offload verify` runs `restic check --read-data`, which downloads and checks the whole repository (R2 charges no egress fee, but it takes as long as the download). Then it picks a random file from the latest snapshot that has a `SHA256SUMS` entry (in any folder under `BACKUP_ROOTS`, `EPISODES_ROOT` or `VLOG_ROOT`), restores it with `restic dump` and compares its SHA-256 with the manifest. Every such file is equally likely (`shuf`), and the output says how many there were to pick from: files without an entry, such as `SHA256SUMS` itself or editing project files, are never picked. On success it writes the time and snapshot ID to `~/.local/state/offload/verified`, the record `status` uses for the Verified column.
 
 `offload verify --subset 5%` is for routine runs: it runs `restic check --read-data-subset 5%`, which reads a random 5% of the data, then does the same restore test. It reports the result but never changes the verified record, so it cannot make a file look safe to delete. **Run a full `offload verify` before any big deletion from the phone.**
 
@@ -169,6 +169,7 @@ restic's documentation for S3-compatible storage (restic 0.19) says to use `s3:h
 - `OFFLOAD_SECRETS=env` takes `RESTIC_PASSWORD` (and the R2 keys) from the environment instead of 1Password.
 - `import --all` or `import --files <name,...>` picks files without the picker and skips the prompts. `import --list` prints the list.
 - `init --yes` skips the confirmation.
+- `OFFLOAD_RANDOM_SEED=<number>` makes the file `verify` picks for its restore test repeatable: the same seed and the same candidate files give the same pick.
 
 The test exits 77 (skipped) if restic is not installed, after it runs every step that doesn't need restic.
 

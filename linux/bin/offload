@@ -49,10 +49,10 @@ init      creates the restic repository that backup and verify use.
 backup    backs up the BACKUP_ROOTS folders (default: EPISODES_ROOT and
           VLOG_ROOT) with restic, then runs restic check. The contents of
           folders named in BACKUP_EXCLUDES (default: derived) are skipped.
-verify   reads the whole backup back (restic check --read-data) and restores
-          one file. --subset reads only N% of the data, for routine runs, and
-          does not mark the snapshot as verified. Run a full verify before a
-          big cleanup on the phone.
+verify    reads the whole backup back (restic check --read-data) and restores
+          one random file that has a SHA256SUMS entry. --subset reads only
+          N% of the data, for routine runs, and does not mark the snapshot
+          as verified. Run a full verify before a big cleanup on the phone.
 find      lists the files in the offload snapshots whose name contains <name>
           (any case), with the newest snapshot that has each version, and
           whether that path is on the laptop now.
@@ -1003,6 +1003,15 @@ do_backup() {
   [ "$rc" -eq 0 ] || exit 1
 }
 
+# 1024 bytes from bash's RANDOM seeded with $1: a repeatable random source.
+seeded_bytes() {
+  local i fmt=""
+  RANDOM=$1
+  for ((i = 0; i < 1024; i++)); do printf -v fmt '%s\\x%02x' "$fmt" $((RANDOM & 255)); done
+  # shellcheck disable=SC2059 # fmt holds only \xHH escapes.
+  printf "$fmt"
+}
+
 do_verify() {
   local subset=""
   while [ $# -gt 0 ]; do
@@ -1017,6 +1026,7 @@ do_verify() {
     [[ $subset =~ ^([0-9]+(\.[0-9]+)?)%$ ]] && awk -v n="${BASH_REMATCH[1]}" 'BEGIN { exit !(n > 0 && n <= 100) }' \
       || die "--subset takes a percentage above 0 and up to 100, like 5%."
   fi
+  [[ ${OFFLOAD_RANDOM_SEED:-0} =~ ^[0-9]+$ ]] || die "OFFLOAD_RANDOM_SEED must be a number."
   restic_ready
   local -A S_SIZE=() S_MTIME=()
   echo "Reading the latest offload snapshot..."
@@ -1044,8 +1054,14 @@ do_verify() {
   done
   [ ${#restorable[@]} -gt 0 ] \
     || die "No file in snapshot $snap has a SHA256SUMS entry, so there is nothing to test a restore with. Run offload manifest on the footage folders."
-  pick=$(printf '%s\n' "${restorable[@]}" | shuf -n1)
-  echo "Restore test: $pick ($(human_size "${S_SIZE[$pick]}"))"
+  # shuf picks uniformly. With OFFLOAD_RANDOM_SEED (for tests) the pick depends
+  # only on the seed and the set of candidates, so it is repeatable.
+  if [ -n "${OFFLOAD_RANDOM_SEED:-}" ]; then
+    pick=$(printf '%s\n' "${restorable[@]}" | sort | shuf -n1 --random-source=<(seeded_bytes "$OFFLOAD_RANDOM_SEED"))
+  else
+    pick=$(printf '%s\n' "${restorable[@]}" | shuf -n1)
+  fi
+  echo "Restore test: $pick ($(human_size "${S_SIZE[$pick]}")), picked at random from ${#restorable[@]} files with a SHA256SUMS entry"
   if ! got=$(run_restic dump "$snap" "$pick" | sha256sum | cut -d' ' -f1); then
     loud "Restore test FAILED: restic dump could not read $pick."
     exit 1
