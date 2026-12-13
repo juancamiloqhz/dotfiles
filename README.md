@@ -73,8 +73,85 @@ Run `./linux/install.sh --links-only` to link the scripts without installing pac
 | `offload find <name>`          | Lists the backed-up files whose name contains `<name>` (any case) and whether they are still on the laptop |
 | `offload restore <name>`       | Restores one file from the latest backup (or `--snapshot <ID>`) to `~/Restore/<today>/` (or `--to <dir>`) |
 | `offload status [--hash]`      | Lists every phone file: on the laptop, in the backup and verified. Only `--hash` lists the files that are safe to delete |
+| `offload help`                 | Prints the workflows below: what to run in each situation, in order (`offload --help` lists every command and flag) |
 
 `import` and `status` mount the phone if it isn't mounted and unmount it when they finish.
+
+#### Workflows
+
+`offload help` prints these recipes in the terminal. Plug in the phone, unlock it and tap Trust if asked. Each command that uses the backup (`backup`, `verify`, `status`, `find`, `restore`) asks 1Password once.
+
+A **snapshot** is restic's record of the backed-up folders at the moment `offload backup` ran. Each backup adds one, uploads only data the repository doesn't have yet, and keeps the older snapshots, so an older version of a file can be restored by its snapshot ID. offload never forgets or prunes snapshots.
+
+offload never deletes anything from the phone. It mounts the phone read-only, and you delete clips yourself in the Photos app.
+
+**1. After recording an episode clip**
+
+```bash
+offload mount
+offload import <episode>     # for example: offload import E001-robotaxis
+offload unmount
+```
+
+`<episode>` is a folder in `EPISODES_ROOT` or a path. Pick the clips with x and confirm with Enter. It worked when each clip prints `ok, sha256 ...` and a summary table for the episode's `media.md` follows; `unmount` then prints `Safe to unplug.`
+
+**2. After recording a personal vlog**
+
+```bash
+offload import --vlog
+# or, for originals downloaded from iCloud.com as "Unmodified Original":
+offload import --vlog --from ~/Downloads/<folder>
+```
+
+`import --vlog` mounts the phone itself and unmounts it when it finishes. It worked when each file prints `ok, sha256 ...`; the copies are in `VLOG_ROOT/<year>/`.
+
+**3. Routine backup, after imports**
+
+```bash
+offload backup && offload verify --subset 10%
+```
+
+`backup` saves a new snapshot, then runs a quick `restic check`. `verify --subset 10%` reads a random 10% of the repository data and test-restores one file. It worked when `backup` prints `Backup done.` and `verify` prints `Restored copy matches SHA256SUMS` and `Subset verify of snapshot ... passed`. That is two 1Password approvals, one per command. A subset verify never marks a snapshot as verified, so it never makes a file count as safe to delete.
+
+**4. Before freeing space on the phone**
+
+```bash
+offload backup
+offload verify
+offload status --hash
+```
+
+A subset verify reads only part of the data, so a damaged pack outside that part goes unnoticed. Only a full `offload verify` reads every byte of the backup back and records the snapshot as verified, and `status` marks a file as verified only when it is in that snapshot. `status --hash` then reads every phone file over USB and compares it, and the laptop copy, with the manifest. Both are slow. It worked when `verify` prints `Verified snapshot ...` and `status --hash` ends with `Safe to delete from the phone: N files` and lists them.
+
+Delete only the listed files, by hand in the Photos app, then empty Recently Deleted. iCloud Photos is sync, not a backup: deleting a clip on the phone deletes it from iCloud too.
+
+**5. Getting a file back**
+
+```bash
+offload find <name>
+offload restore <name>
+offload restore <name> --snapshot <ID>    # an older version; the ID comes from find
+offload restore <name> --to <dir>         # into <dir>/<today>/ instead of ~/Restore/<today>/
+```
+
+`find` lists each backed-up version of the matching files with its snapshot ID and whether the file is still on the laptop. `restore` writes the file from the latest snapshot (or `--snapshot <ID>`) to `~/Restore/<today>/<name>` and never overwrites a file. It worked when it prints `Restored to ...` and then `Matches the SHA256SUMS entry ...`, or `No manifest entry` with the file's SHA-256 when the original folder has no entry for it.
+
+**Troubleshooting**
+
+- **A clip doesn't show over USB.** With Optimize iPhone Storage on, the original may be only in iCloud. Open the clip in Photos, tap Edit, wait for it to load, tap Cancel, then run the import again. Or download it from iCloud.com and use `--from`.
+- **The 1Password prompt was dismissed or timed out.** offload asks before it uses the backup, so it stopped without changing anything there. Run the same command again.
+- **restic says "repository is already locked" after a crash or power loss.** offload has no unlock command; run restic directly, with the secrets from 1Password. First make sure no offload or restic is running (`pgrep -a restic` prints nothing). Then:
+
+  ```bash
+  op run --env-file ~/.config/offload/secrets.env -- \
+    restic -r <RESTIC_REPOSITORY> -o s3.region=auto unlock
+  ```
+
+  Use the `RESTIC_REPOSITORY` value from `~/.config/offload/config`, and your `SECRETS_FILE` and `S3_REGION` if you set them (offload passes `-o s3.region=...` only for `s3:` repositories). Without `--remove-all`, `restic unlock` removes only stale locks. Then run the offload command again.
+- **"No iPhone detected", or the phone is not mounted.** Unlock the phone, tap Trust, check the cable, then run `offload unmount` and `offload mount`.
+- **The Videos folder is not found.** `offload mount` points to `~/iphone/DCIM/101APPLE`, but the folder may be `100APPLE` or another number: run `ls ~/iphone/DCIM`. `import` and `status` read every folder in `DCIM`, so you don't need the name.
+
+#### Commands in detail
 
 **Importing:** run `offload import <episode>`, for example `offload import E001-robotaxis`, or `offload import --vlog`. It asks whether to include photos, shows the newest files first with date, size and kind, and lets you tick the ones to copy (x selects, Enter confirms, Esc cancels). Live Photo video parts are hidden unless you include photos. Files already anywhere under `EPISODES_ROOT` or `VLOG_ROOT` are marked "✓ imported". Each file is copied as `YYYYMMDD_HHMMSS_<phone name>` using the recording date. The phone file is read once: the same bytes are written to a `.partial` file and hashed, then the copy is hashed again. Only a copy whose hashes match is renamed into place, and an existing file is never overwritten. The tool checks for free space first and prints a summary table for the episode's `media.md`. `<episode>` is a folder under `EPISODES_ROOT` or a path.
 

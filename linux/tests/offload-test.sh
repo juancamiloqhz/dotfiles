@@ -567,6 +567,22 @@ if [ "$HAVE_RESTIC" -eq 1 ]; then
   ok "verify restore test: picks among all $entries manifest entries, different seeds pick different files"
 fi
 
+# 19. offload help lists the recipes; offload alone still prints the usage.
+expect_ok help
+for recipe in "After recording an episode clip" "After recording a personal vlog" \
+  "Routine backup, after imports" "Before freeing space on the phone" "Getting a file back" \
+  "Troubleshooting"; do
+  has "$recipe"
+done
+has "offload backup && offload verify --subset 10%"
+has "restic -r <RESTIC_REPOSITORY> -o s3.region=auto unlock"
+[ "$(awk 'length > 79' <<< "$OUT")" = "" ] || fail "offload help has lines over 79 columns"
+run
+[ "$RC" -eq 2 ] || fail "offload with no arguments exited $RC, not 2"
+has "usage: offload mount | unmount"
+has "What to run when: offload help"
+ok "help prints the five recipes and troubleshooting; no arguments prints the usage"
+
 if [ "$HAVE_RESTIC" -eq 0 ]; then
   echo "SKIPPED: restic is not installed (sudo pacman -S restic). init, backup, verify, verify --subset and the backed-up and safe-to-delete counts did not run."
   exit 77

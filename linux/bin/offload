@@ -66,8 +66,85 @@ Commands that use the backup ask 1Password once, through op run --env-file
 SECRETS_FILE, and pass the secrets only to restic.
 
 Config: $CONFIG_FILE. Nothing on the phone is ever changed or deleted.
+
+What to run when: offload help
 EOF
   exit "${1:-2}"
+}
+
+# offload help: the commands to run in each situation, in order. Keep every
+# line within 80 columns.
+guide() {
+  local cfg=${CONFIG_DIR/#"$HOME"/\~}
+  cat <<EOF
+offload: what to run, by situation
+
+Plug in the phone, unlock it and tap Trust if asked. Each command that uses
+the backup asks 1Password once.
+
+1. After recording an episode clip
+     offload mount
+     offload import <episode>
+     offload unmount
+   <episode> is a folder in EPISODES_ROOT, like E001-robotaxis, or a path.
+   Pick the clips with x and confirm with Enter.
+   Success: each clip prints "ok, sha256 ...", then a table for media.md;
+   unmount prints "Safe to unplug."
+
+2. After recording a personal vlog
+     offload import --vlog
+   For originals downloaded from iCloud.com as "Unmodified Original":
+     offload import --vlog --from ~/Downloads/<folder>
+   Success: each file prints "ok, sha256 ..." and is in VLOG_ROOT/<year>.
+
+3. Routine backup, after imports
+     offload backup && offload verify --subset 10%
+   Success: backup prints "Backup done."; verify prints "Restored copy
+   matches SHA256SUMS" and "Subset verify of snapshot ... passed".
+   A subset verify never makes a file count as safe to delete.
+
+4. Before freeing space on the phone
+     offload backup
+     offload verify
+     offload status --hash
+   verify reads back the whole backup, and status --hash reads every phone
+   file over USB: both are slow.
+   Success: verify prints "Verified snapshot ..."; status --hash ends with
+   "Safe to delete from the phone: N files" and lists them.
+   Delete only those files, by hand in the Photos app, then empty Recently
+   Deleted. offload never deletes from the phone. Deleting there deletes
+   from iCloud Photos too.
+
+5. Getting a file back
+     offload find <name>
+     offload restore <name>
+   find lists each backed-up version with its snapshot ID. restore writes
+   the file from the latest backup to ~/Restore/<today>/<name>.
+     offload restore <name> --snapshot <ID>     an older version (ID: find)
+     offload restore <name> --to <dir>          into <dir>/<today>/
+   Success: "Restored to ...", then "Matches the SHA256SUMS entry ..." (or
+   "No manifest entry" and the file's SHA-256).
+
+Troubleshooting
+- A clip doesn't show over USB: with Optimize iPhone Storage on, its
+  original may be only in iCloud. Open it in Photos, tap Edit, wait for it
+  to load, tap Cancel. Then run the import again.
+- The 1Password prompt was dismissed or timed out: offload stopped before
+  it used the backup. Run the same command again.
+- "repository is already locked" after a crash or power loss: make sure
+  no offload or restic is running (pgrep -a restic prints nothing), then:
+    op run --env-file $cfg/secrets.env -- \\
+      restic -r <RESTIC_REPOSITORY> -o s3.region=auto unlock
+  Use the RESTIC_REPOSITORY value from $cfg/config, and your
+  SECRETS_FILE and S3_REGION if you set them. restic unlock removes only
+  stale locks. Then run the offload command again.
+- "No iPhone detected", or the phone is not mounted: unlock the phone, tap
+  Trust, check the cable, then run offload unmount and offload mount.
+- The Videos folder is not found: it may be 100APPLE, 101APPLE or another
+  number (ls ~/iphone/DCIM). import and status read every DCIM folder.
+
+All commands and flags: offload --help
+EOF
 }
 
 die() { printf 'offload: %s\n' "$*" >&2; exit 1; }
@@ -1438,7 +1515,8 @@ do_status() {
 
 case "${1:-}" in
   "") usage ;;
-  -h|--help|help) usage 0 ;;
+  -h|--help) usage 0 ;;
+  help) [ $# -eq 1 ] || usage; guide; exit 0 ;;
 esac
 ORIG_ARGS=("$@")
 load_config
