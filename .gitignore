@@ -10,3 +10,6 @@
 *.enc
 *.swp
 *~
+
+# Claude Code writes its per-folder settings here on its own
+.claude/settings.local.json
